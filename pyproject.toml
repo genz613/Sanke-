@@ -1,0 +1,15 @@
+[project]
+name = "outlook-automation"
+version = "1.0.0"
+description = "Terminal Outlook mail automation with campaign management and reports"
+requires-python = ">=3.10"
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

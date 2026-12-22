@@ -1,0 +1,9 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": "fastapi",
+  "functions": {
+    "app.py": {
+      "excludeFiles": "{config/**,desktop/**,OutLook-Mail-Automation-2/**,packaging/**,tests/**}"
+    }
+  }
+}

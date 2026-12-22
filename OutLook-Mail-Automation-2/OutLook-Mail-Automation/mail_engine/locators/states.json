@@ -1,0 +1,148 @@
+{
+  "_README": [
+    "Page states for the dynamic navigation engine. locators.json answers HOW do",
+    "I find an element; this file answers WHAT page is this and WHAT should",
+    "happen. Fields:",
+    "  rank            lower wins ties; author priority, not confidence",
+    "  url_host        allowed hostnames; a rule that pins a host and matches it",
+    "                  outranks one that declares none",
+    "  any_text        phrases looked for in the active scope's visible text",
+    "  none_text       phrases that veto the state outright",
+    "  require_locator locator key that must be VISIBLE to confirm the state",
+    "  absent_locator  locator keys that must NOT be visible - the escape-hatch",
+    "                  guard. A terminal state needs one of these or it will fire",
+    "                  on a page the account could still have walked out of.",
+    "  act             what to do once resolved; expect names the next state.",
+    "                  A terminal act names a CONDITION (blocked / verification /",
+    "                  limit), never a sender status: escalation turns it into a",
+    "                  typed exception and RecoveryManager owns the row.",
+    "Resolution never invents a state: no candidate is UNKNOWN, a tie the rules",
+    "cannot separate is AMBIGUOUS. Neither is a sender status."
+  ],
+
+  "OTP_CODE": {
+    "rank": 10,
+    "url_host": ["login.live.com", "login.microsoftonline.com"],
+    "any_text": ["enter the code", "enter code", "verification code",
+                 "we sent a code", "one-time code", "approve sign in"],
+    "none_text": ["privacy statement"],
+    "require_locator": "IDENTITY_VERIFICATION",
+    "absent_locator": ["USE_PASSWORD", "PASSWORD_FIELD"],
+    "act": {"kind": "terminal", "condition": "verification", "verification_kind": "otp"}
+  },
+
+  "IDENTITY_PROOF_SELECTION": {
+    "rank": 10,
+    "url_host": ["login.live.com", "login.microsoftonline.com"],
+    "any_text": ["one more step to verify"],
+    "absent_locator": ["USE_PASSWORD", "PASSWORD_FIELD"],
+    "act": {"kind": "terminal", "condition": "verification", "verification_kind": "otp"}
+  },
+
+  "HUMAN_CHALLENGE": {
+    "rank": 10,
+    "any_text": ["prove you're human", "prove you are human", "verify you are human"],
+    "require_locator": "HUMAN_VERIFICATION",
+    "absent_locator": [],
+    "act": {"kind": "terminal", "condition": "verification", "verification_kind": "human"}
+  },
+
+  "SECURITY_INFO_REMINDER": {
+    "rank": 10,
+    "url_host": ["account.live.com"],
+    "any_text": ["is your security info still accurate"],
+    "require_locator": "SECURITY_INFO_REMINDER",
+    "absent_locator": [],
+    "act": {"kind": "terminal", "condition": "verification", "verification_kind": "security_info"}
+  },
+
+  "ACCOUNT_BLOCKED": {
+    "rank": 5,
+    "any_text": ["account has been locked", "temporarily blocked",
+                 "account suspended", "compliance lock"],
+    "absent_locator": [],
+    "act": {"kind": "terminal", "condition": "blocked"}
+  },
+
+  "DAILY_LIMIT": {
+    "rank": 5,
+    "any_text": ["daily limit", "sending limit", "message limit",
+                 "too many messages", "too many recipients"],
+    "require_locator": "DAILY_LIMIT_REACHED",
+    "absent_locator": [],
+    "act": {"kind": "terminal", "condition": "limit"}
+  },
+
+  "BAD_CREDENTIALS": {
+    "rank": 8,
+    "url_host": ["login.live.com", "login.microsoftonline.com"],
+    "any_text": ["password is incorrect", "account does not exist",
+                 "that microsoft account doesn't exist"],
+    "require_locator": "LOGIN_ERROR",
+    "absent_locator": [],
+    "act": {"kind": "terminal", "condition": "credentials"}
+  },
+
+  "EMAIL_ENTRY": {
+    "rank": 30,
+    "url_host": ["login.live.com", "login.microsoftonline.com"],
+    "require_locator": "EMAIL_FIELD",
+    "absent_locator": ["IDENTITY_VERIFICATION"],
+    "act": {"kind": "fill", "locator": "EMAIL_FIELD", "from": "email",
+            "then_click": "NEXT_BUTTON",
+            "expect": ["PASSWORD_CHOICE", "PASSWORD_ENTRY", "OTP_CODE"]}
+  },
+
+  "PASSWORD_CHOICE": {
+    "rank": 20,
+    "any_text": ["use your password", "use a password",
+                 "sign in with a password", "use password instead"],
+    "require_locator": "USE_PASSWORD",
+    "act": {"kind": "click", "locator": "USE_PASSWORD",
+            "expect": ["PASSWORD_ENTRY", "OTP_CODE"]}
+  },
+
+  "PASSWORD_ENTRY": {
+    "rank": 20,
+    "url_host": ["login.live.com", "login.microsoftonline.com"],
+    "require_locator": "PASSWORD_FIELD",
+    "act": {"kind": "fill", "locator": "PASSWORD_FIELD", "from": "password",
+            "then_click": "SIGN_IN",
+            "expect": ["MAILBOX", "STAY_SIGNED_IN", "OTP_CODE", "ACCOUNT_BLOCKED"]}
+  },
+
+  "STAY_SIGNED_IN": {
+    "rank": 40,
+    "any_text": ["stay signed in"],
+    "require_locator": "YES_BUTTON",
+    "act": {"kind": "click", "locator": "YES_BUTTON", "expect": ["MAILBOX"]}
+  },
+
+  "DOWNLOAD_APP_CARD": {
+    "rank": 60,
+    "any_text": ["download the free app", "get the outlook app"],
+    "act": {"kind": "dismiss", "container": "DOWNLOAD_APP_MODAL",
+            "locator": "DOWNLOAD_APP_CLOSE", "expect_not": "DOWNLOAD_APP_CARD"}
+  },
+
+  "WHATS_NEW_PROMPT": {
+    "rank": 60,
+    "any_text": ["what's new"],
+    "act": {"kind": "dismiss", "container": "OPTIONAL_PROMPT",
+            "locator": "OPTIONAL_PROMPT_CLOSE", "expect_not": "WHATS_NEW_PROMPT"}
+  },
+
+  "ADD_RECIPIENTS_PICKER": {
+    "rank": 60,
+    "any_text": ["add recipients"],
+    "act": {"kind": "dismiss", "container": "ADD_RECIPIENTS_MODAL",
+            "locator": "ADD_RECIPIENTS_CANCEL", "expect_not": "ADD_RECIPIENTS_PICKER"}
+  },
+
+  "MAILBOX": {
+    "rank": 1,
+    "url_host": ["outlook.live.com", "outlook.office.com", "outlook.office365.com"],
+    "require_locator": "LOGIN_SUCCESS_INDICATORS",
+    "act": {"kind": "done", "reason": "mailbox ready"}
+  }
+}

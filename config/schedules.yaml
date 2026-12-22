@@ -1,0 +1,10 @@
+# Offline test fixture for the engine’s existing folder mapping.
+folders:
+  "Dhruv : Bingo":
+    Monday: {emails: [1, 1], bcc: [1, 1]}
+    Tuesday: {emails: [1, 1], bcc: [1, 1]}
+    Wednesday: {emails: [1, 1], bcc: [1, 1]}
+    Thursday: {emails: [1, 1], bcc: [1, 1]}
+    Friday: {emails: [1, 1], bcc: [1, 1]}
+    Saturday: {emails: [1, 1], bcc: [1, 1]}
+    Sunday: {emails: [1, 1], bcc: [1, 1]}
