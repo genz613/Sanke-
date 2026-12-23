@@ -8,6 +8,7 @@ Rectangle {
     property bool registering: false
     property bool changing: false              // choosing a new password (also after an administrator reset)
     property bool allowRegister: true
+    property string dismissed: ""              // a message from the other form, no longer shown after switching
     property string blurb: ""
     color: theme.bg
     // Never leave a password in the field once the page is left (sign-in, sign-out, pending).
@@ -75,7 +76,8 @@ Rectangle {
             PasswordField { id: newPassword; objectName: "newPasswordField"; Layout.fillWidth: true; visible: page.changing
                         placeholderText: "New password (10+ characters)"; enabled: !app.authBusy; onAccepted: go.clicked() }
 
-            Text { Layout.fillWidth: true; wrapMode: Text.Wrap; visible: app.authMessage.length > 0
+            Text { objectName: "authMessage"; Layout.fillWidth: true; wrapMode: Text.Wrap
+                   visible: app.authMessage.length > 0 && app.authMessage !== page.dismissed
                    text: app.authMessage; color: app.authMessageOk ? page.theme.ok : page.theme.danger; font.family: page.theme.font; font.pixelSize: 12 }
 
             ActionButton {
@@ -84,21 +86,24 @@ Rectangle {
                 text: app.authBusy ? "Please wait…" : (page.changing ? (page.allowRegister ? "Request password change" : "Change password") : page.registering ? "Request account" : "Sign in")
                 enabled: !app.authBusy && email.text.length > 0 && password.text.length > 0
                          && (!page.registering || name.text.length > 0) && (!page.changing || newPassword.text.length >= 10)
-                onClicked: page.changing ? app.changePassword(email.text, password.text, newPassword.text)
-                                            : page.registering ? app.register(email.text, name.text, password.text)
-                                            : app.signIn(email.text, password.text)
+                onClicked: {
+                    page.dismissed = ""
+                    if (page.changing) app.changePassword(email.text, password.text, newPassword.text)
+                    else if (page.registering) app.register(email.text, name.text, password.text)
+                    else app.signIn(email.text, password.text)
+                }
             }
             ActionButton {
                 visible: page.allowRegister && !page.changing
                 Layout.fillWidth: true; theme: page.theme; outline: true; tone: page.theme.accentDark
                 text: page.registering ? "I already have an account" : "Request an account"
-                onClicked: page.registering = !page.registering
+                onClicked: { page.registering = !page.registering; page.dismissed = app.authMessage }
             }
             ActionButton {
                 objectName: "changePasswordToggle"; visible: !page.registering
                 Layout.fillWidth: true; theme: page.theme; outline: true; tone: page.theme.accentDark
                 text: page.changing ? "Back to sign in" : "Change password"
-                onClicked: { page.changing = !page.changing; password.text = ""; newPassword.text = "" }
+                onClicked: { page.changing = !page.changing; page.dismissed = app.authMessage; password.text = ""; newPassword.text = "" }
             }
         }
     }

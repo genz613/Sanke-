@@ -75,7 +75,12 @@ def _raise(status, body):
     if status == 422:
         raise AuthError("invalid", "Check the name and e-mail address, and use a password of at least 10 characters.",
                         status)
-    raise AuthError("error", "Request failed.", status)
+    if status == 404:                            # our own refusals carry a code, so this address does not exist there
+        raise AuthError("not_supported", "The server does not have this feature yet. The backend must be updated first.",
+                        status)
+    if status >= 500:
+        raise AuthError("server_error", f"The server had a problem (error {status}). Try again in a few minutes.", status)
+    raise AuthError("error", f"Request failed (error {status}).", status)
 
 
 class AuthClient:

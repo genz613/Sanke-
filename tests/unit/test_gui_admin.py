@@ -13,7 +13,7 @@ os.environ.setdefault("QT_QUICK_BACKEND", "software")
 from PySide6.QtCore import QCoreApplication  # noqa: E402
 
 from desktop.admin_bridge import AdminBridge  # noqa: E402
-from desktop.auth_client import AuthClient  # noqa: E402
+from desktop.auth_client import AuthClient, AuthError  # noqa: E402
 from server import security  # noqa: E402
 from server.app import Settings, create_app  # noqa: E402
 from server.models import User, utcnow  # noqa: E402
@@ -277,3 +277,28 @@ def test_cancel_on_a_confirmation_never_runs_the_action():
              "assert 'not configured' in bridge.authMessage, bridge.authMessage\n")
     ok, warnings = load_qml("admin", probe)
     assert ok and not warnings, warnings
+
+
+def test_failed_change_password_names_the_cause_and_does_not_stay_on_the_sign_in_form():
+    """An older server answers 404 without a code. The window used to show only "Request failed."."""
+    probe = ("from PySide6.QtCore import QObject, QMetaObject\n"
+             "from desktop.auth_client import AuthClient\n"
+             "bridge._auth = AuthClient(lambda *a: (404, {'detail': 'Not Found'}), 'admin')\n"
+             "root = engine.rootObjects()[0]\n"
+             "text, toggle = (root.findChild(QObject, n) for n in ('authMessage', 'changePasswordToggle'))\n"
+             "QMetaObject.invokeMethod(toggle, 'click')\n"
+             "bridge.changePassword('a@example.test', 'old', 'new-password')\n"
+             "QTest.qWait(400)\n"
+             "assert text.property('visible') and 'backend must be updated' in text.property('text')\n"
+             "QMetaObject.invokeMethod(toggle, 'click')\n"
+             "QTest.qWait(100)\n"
+             "assert not text.property('visible')\n")
+    ok, warnings = load_qml("admin", probe)
+    assert ok and not warnings, warnings
+
+
+@pytest.mark.parametrize("status, words", [(500, "server had a problem (error 500)"), (418, "error 418")])
+def test_errors_without_a_code_show_the_status(status, words):
+    with pytest.raises(AuthError) as caught:
+        AuthClient(lambda *a: (status, {}), "admin").login("a@example.test", PW)
+    assert words in str(caught.value)
