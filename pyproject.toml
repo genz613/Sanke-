@@ -3,6 +3,14 @@ name = "outlook-automation"
 version = "1.0.0"
 description = "Terminal Outlook mail automation with campaign management and reports"
 requires-python = ">=3.10"
+dependencies = [
+    "fastapi>=0.115",
+    "sqlalchemy>=2.0",
+    "psycopg[binary]>=3.2",
+    "argon2-cffi>=23.1",
+    "pyjwt>=2.8",
+    "email-validator>=2.1",
+]
 
 [tool.ruff]
 line-length = 120
