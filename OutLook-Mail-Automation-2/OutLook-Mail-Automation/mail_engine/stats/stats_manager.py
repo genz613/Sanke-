@@ -147,6 +147,15 @@ class SyncManager:
 
     def _write_file(self, path, headers, rows):
         """Write headers + rows back to a CSV or XLSX file."""
+        def text_cells(ws, row):
+            """Store text such as an "=abc" password as text; openpyxl would make it an empty formula."""
+            cells = list(row)
+            for i, value in enumerate(cells):
+                if isinstance(value, str) and value.startswith("="):
+                    cells[i] = WriteOnlyCell(ws, value)
+                    cells[i].data_type = "s"
+            return cells
+
         attempts = 3
         for attempt in range(1, attempts + 1):
             try:
@@ -164,30 +173,34 @@ class SyncManager:
                     # preserved, which is fine for big data lists (email+status);
                     # the small, formatted sender file uses the branch below.
                     from openpyxl import Workbook
+                    from openpyxl.cell import WriteOnlyCell
                     wb = Workbook(write_only=True)
                     ws = wb.create_sheet()
-                    ws.append(list(headers))
+                    ws.append(text_cells(ws, headers))
                     for r in rows:
-                        ws.append(list(r))
+                        ws.append(text_cells(ws, r))
                     wb.save(path)
                     wb.close()
                 else:
                     from openpyxl import load_workbook, Workbook
+                    from openpyxl.cell import WriteOnlyCell
                     if os.path.exists(path):
                         wb = load_workbook(path)
                         ws = wb.active
                         # Overwrite values, keeping existing formatting intact where possible
                         for r_idx, row_data in enumerate([headers] + rows, start=1):
                             for c_idx, val in enumerate(row_data, start=1):
-                                ws.cell(row=r_idx, column=c_idx, value=val)
+                                cell = ws.cell(row=r_idx, column=c_idx, value=val)
+                                if isinstance(val, str) and val.startswith("="):
+                                    cell.data_type = "s"
                         wb.save(path)
                         wb.close()
                     else:
                         wb = Workbook()
                         ws = wb.active
-                        ws.append(headers)
+                        ws.append(text_cells(ws, headers))
                         for r in rows:
-                            ws.append(r)
+                            ws.append(text_cells(ws, r))
                         wb.save(path)
                         wb.close()
                 return

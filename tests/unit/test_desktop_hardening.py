@@ -102,7 +102,8 @@ def test_schedule_needs_a_whole_name_and_a_cap(monkeypatch):
     assert schedule_key("Dhruv Patel") == schedule_key("dev") == schedule_key("Bingo 2") == "Dhruv : Bingo"
     assert schedule_key("GrowMore") == schedule_key(" grow  more x") == "Grow More"
     assert schedule_key("a JGM73") == "JGM73"
-    for name in ("Devika Rao", "Devon Lee", "Priya Shah", ""):
+    assert schedule_key("Bingo_2") == schedule_key("Dev2") == "Dhruv : Bingo"
+    for name in ("Devika Rao", "Devon Lee", "Dhruvil", "Growmoremart", "Priya Shah", ""):
         assert schedule_key(name) == "" and "no sending schedule" in schedule_problem(name, "Monday")
     limits = {"emails": [1, 1], "bcc": [1, 1], "recipient_cap": 5}
     monkeypatch.setattr("mail_engine.config.FOLDERS_CONFIG", {"Dhruv : Bingo": {"Monday": limits, "Friday": {
@@ -209,10 +210,10 @@ def sender_book(folder):
 
 def test_excel_password_starting_with_equals_is_never_lost(tmp_path):
     camp = sender_book(tmp_path / "C")
-    with pytest.raises(sender_admin.SenderAdminError, match="starts with '='"):
-        sender_admin.add_sender(camp, "c@example.test", "=abc123")
+    sender_admin.add_sender(camp, "c@example.test", "=abc123")
     sender_admin.edit_sender(camp, "b@example.test", new_password="changed")
     assert sender_admin.sender_password(camp, "a@example.test") == "=text"         # an existing one survives
+    assert sender_admin.sender_password(camp, "c@example.test") == "=abc123"
     csv = tmp_path / "D"
     csv.mkdir()
     (csv / "sender_list.csv").write_text("Email,Password\na@example.test,x\n")

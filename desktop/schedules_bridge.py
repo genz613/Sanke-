@@ -6,19 +6,11 @@ import tempfile
 from pathlib import Path
 
 import yaml
-from mail_engine.config import DEFAULT_RECIPIENT_CAP, schedule_folder_key, schedule_limits
+from mail_engine.config import DEFAULT_RECIPIENT_CAP, schedule_limits
+from mail_engine.config import schedule_folder_key as schedule_key
 from PySide6.QtCore import Property, QLockFile, QObject, Signal, Slot
 
 DAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
-
-
-def schedule_key(name):
-    """The engine's schedule for an account name, or "" when there is none.
-
-    The engine matches name prefixes, so "Devika" would get the "dev" schedule. Only a whole first word counts here.
-    """
-    words = " ".join(name.lower().split())
-    return schedule_folder_key(name) if "jgm73" in words or re.match(r"(grow ?more|bingo|dhruv|dev)\b", words) else ""
 
 
 def schedule_problem(name, day):

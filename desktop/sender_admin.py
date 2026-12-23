@@ -38,21 +38,6 @@ class _Files(SyncManager):
     def __init__(self):  # noqa: D401 - deliberately skips SyncManager.__init__ (no DatabaseManager)
         pass
 
-    def _write_file(self, path, headers, rows):
-        """The engine's writer, then restore text starting with "=", which openpyxl stores as an (empty) formula."""
-        super()._write_file(path, headers, rows)
-        cells = [(r, c, v) for r, row in enumerate([headers, *rows], 1) for c, v in enumerate(row, 1)
-                 if isinstance(v, str) and v.startswith("=")]
-        if self._is_csv(path) or not cells:
-            return
-        from openpyxl import load_workbook
-        wb = load_workbook(path)
-        for r, c, value in cells:
-            cell = wb.active.cell(r, c, value)
-            cell.data_type = "s"
-        wb.save(path)
-        wb.close()
-
 
 _FILES = _Files()
 
@@ -146,16 +131,12 @@ def _clean_email(email):
     return email
 
 
-def _clean_password(password, path):
+def _clean_password(password):
     password = _FILES._clean_sender_credential(password)
     if not password:
         raise SenderAdminError("Enter the account password.")
     if "\n" in password or "\r" in password:
         raise SenderAdminError("A password cannot contain line breaks.")
-    if password.startswith("=") and path.suffix.lower() == ".xlsx":
-        # The engine rewrites this file after a run and would turn the password into an empty formula.
-        raise SenderAdminError("An Excel list cannot keep a password that starts with '='. "
-                               "Save the sender list as sender_list.csv and use that instead.")
     return password
 
 
@@ -191,7 +172,7 @@ def add_sender(campaign_dir, email, password):
     email = _clean_email(email)
     with _exclusive(campaign_dir):
         path = list_path(campaign_dir)
-        password = _clean_password(password, path)
+        password = _clean_password(password)
         headers, rows, col = _read(path)
         if _find(rows, col, email) is not None:
             raise SenderAdminError(f"{email} is already in the sender list.")
@@ -229,7 +210,7 @@ def edit_sender(campaign_dir, email, new_email="", new_password=""):
                 pw_col = len(headers) - 1
             while len(row) <= pw_col:
                 row.append("")
-            row[pw_col] = _clean_password(new_password, path)
+            row[pw_col] = _clean_password(new_password)
         _backup(path)
         _FILES._write_file(str(path), headers, rows)
 
