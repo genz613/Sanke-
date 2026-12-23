@@ -35,6 +35,9 @@ local `config/settings.json` and schedule settings.
 
 Build both apps into a new folder with
 `python packaging/build_desktop.py --auth-url https://your-server --out dist/new`.
+Then `python packaging/build_desktop.py --installer dist/new/Automation` packs Automation into one
+`MailAutomation-Setup.exe` for users (needs Inno Setup 6; Admin is left out). It installs per user, and
+an update or uninstall keeps the user's schedule, workspace choice and results.
 
 Automation opens in test mode. A live run also needs a verified `consent.json` in the
 workspace (see `desktop/consent.py`) and a sending schedule with a daily cap for that day.
