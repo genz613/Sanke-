@@ -168,8 +168,8 @@ def test_paused_account_cannot_start_and_idle_app_makes_no_calls(world):
     assert calls == []
     admin("POST", f"/admin/users/{uid}/pause")
     b.start()
-    assert calls == ["/auth/me"] and b.state == "idle"
-    assert not b.signedIn and b.accountPaused
+    assert wait_for(lambda: b.accountPaused)
+    assert calls == ["/auth/me"] and b.state == "idle" and not b.signedIn
 
 
 def test_snapshot_is_sent_once_at_sign_in(world):

@@ -25,6 +25,7 @@ from mail_engine.stats.database_lock import DatabaseLock
 from mail_engine.stats.stats_manager import SyncManager
 
 LIST_NAMES = ("sender_list.csv", "sender_list.xlsx")
+MASK = "********"
 
 
 class SenderAdminError(ValueError):
@@ -36,6 +37,21 @@ class _Files(SyncManager):
 
     def __init__(self):  # noqa: D401 - deliberately skips SyncManager.__init__ (no DatabaseManager)
         pass
+
+    def _write_file(self, path, headers, rows):
+        """The engine's writer, then restore text starting with "=", which openpyxl stores as an (empty) formula."""
+        super()._write_file(path, headers, rows)
+        cells = [(r, c, v) for r, row in enumerate([headers, *rows], 1) for c, v in enumerate(row, 1)
+                 if isinstance(v, str) and v.startswith("=")]
+        if self._is_csv(path) or not cells:
+            return
+        from openpyxl import load_workbook
+        wb = load_workbook(path)
+        for r, c, value in cells:
+            cell = wb.active.cell(r, c, value)
+            cell.data_type = "s"
+        wb.save(path)
+        wb.close()
 
 
 _FILES = _Files()
@@ -85,6 +101,31 @@ def sender_password(campaign_dir, email):
     return str(_FILES._clean_sender_credential(rows[i][pw_col]))
 
 
+def masked_copy(path, folder):
+    """A copy of the sender list with every password column blanked out, for reports."""
+    def hide(headers):
+        return [i for i, h in enumerate(headers) if any(k in str(h or "").lower() for k in ("pass", "pwd"))]
+    target = Path(folder) / path.name
+    if path.suffix.lower() == ".csv":
+        headers, rows = _FILES._read_file(str(path))
+        for row in rows:
+            for i in hide(headers):
+                if i < len(row) and row[i]:
+                    row[i] = MASK
+        _FILES._write_file(str(target), headers, rows)
+        return target
+    from openpyxl import load_workbook
+    wb = load_workbook(path)
+    for sheet in wb.worksheets:
+        for i in hide([c.value for c in sheet[1]]):
+            for (cell,) in sheet.iter_rows(min_row=2, min_col=i + 1, max_col=i + 1):
+                if cell.value is not None:
+                    cell.value = MASK
+    wb.save(target)
+    wb.close()
+    return target
+
+
 def _find(rows, col, email):
     email = email.strip().lower()
     return next((i for i, r in enumerate(rows) if _email_of(r, col) == email), None)
@@ -105,12 +146,16 @@ def _clean_email(email):
     return email
 
 
-def _clean_password(password):
+def _clean_password(password, path):
     password = _FILES._clean_sender_credential(password)
     if not password:
         raise SenderAdminError("Enter the account password.")
     if "\n" in password or "\r" in password:
         raise SenderAdminError("A password cannot contain line breaks.")
+    if password.startswith("=") and path.suffix.lower() == ".xlsx":
+        # The engine rewrites this file after a run and would turn the password into an empty formula.
+        raise SenderAdminError("An Excel list cannot keep a password that starts with '='. "
+                               "Save the sender list as sender_list.csv and use that instead.")
     return password
 
 
@@ -143,9 +188,10 @@ def list_senders(campaign_dir, today=None):
 
 # --------------------------------------------------------------------------- list changes
 def add_sender(campaign_dir, email, password):
-    email, password = _clean_email(email), _clean_password(password)
+    email = _clean_email(email)
     with _exclusive(campaign_dir):
         path = list_path(campaign_dir)
+        password = _clean_password(password, path)
         headers, rows, col = _read(path)
         if _find(rows, col, email) is not None:
             raise SenderAdminError(f"{email} is already in the sender list.")
@@ -183,7 +229,7 @@ def edit_sender(campaign_dir, email, new_email="", new_password=""):
                 pw_col = len(headers) - 1
             while len(row) <= pw_col:
                 row.append("")
-            row[pw_col] = _clean_password(new_password)
+            row[pw_col] = _clean_password(new_password, path)
         _backup(path)
         _FILES._write_file(str(path), headers, rows)
 

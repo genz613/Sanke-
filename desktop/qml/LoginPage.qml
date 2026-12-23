@@ -6,11 +6,12 @@ Rectangle {
     id: page
     required property var theme
     property bool registering: false
+    property bool changing: false              // choosing a new password (also after an administrator reset)
     property bool allowRegister: true
     property string blurb: ""
     color: theme.bg
     // Never leave a password in the field once the page is left (sign-in, sign-out, pending).
-    onVisibleChanged: password.text = ""
+    onVisibleChanged: { password.text = ""; newPassword.text = "" }
 
     // Shown after an administrator paused this account (Automation.exe only; Admin.exe has no such flag).
     Rectangle {
@@ -56,7 +57,11 @@ Rectangle {
                    font.family: page.theme.font; font.pixelSize: 24 }
             Text { Layout.fillWidth: true; wrapMode: Text.Wrap; color: page.theme.muted
                    font.family: page.theme.font; font.pixelSize: 12
-                   text: page.blurb.length > 0 ? page.blurb : page.registering
+                   text: page.blurb.length > 0 ? page.blurb : page.changing
+                         ? "Enter your current password and a new one of at least 10 characters. An administrator must approve the "
+                           + "change; until then your current password keeps working. A temporary password from an "
+                           + "administrator is replaced at once."
+                         : page.registering
                          ? "Request an account. An administrator must approve it before you can sign in."
                          : "Sign in with the account an administrator approved. Each account works on one approved computer." }
 
@@ -65,8 +70,10 @@ Rectangle {
             TextField { id: email; Layout.fillWidth: true; placeholderText: "E-mail"; selectByMouse: true
                         enabled: !app.authBusy; inputMethodHints: Qt.ImhEmailCharactersOnly }
             PasswordField { id: password; objectName: "passwordField"; Layout.fillWidth: true
-                        placeholderText: "Password (10+ characters)"; enabled: !app.authBusy
-                        onAccepted: go.clicked() }
+                        placeholderText: page.changing ? "Current or temporary password" : "Password (10+ characters)"
+                        enabled: !app.authBusy; onAccepted: go.clicked() }
+            PasswordField { id: newPassword; objectName: "newPasswordField"; Layout.fillWidth: true; visible: page.changing
+                        placeholderText: "New password (10+ characters)"; enabled: !app.authBusy; onAccepted: go.clicked() }
 
             Text { Layout.fillWidth: true; wrapMode: Text.Wrap; visible: app.authMessage.length > 0
                    text: app.authMessage; color: app.authMessageOk ? page.theme.ok : page.theme.danger; font.family: page.theme.font; font.pixelSize: 12 }
@@ -74,17 +81,24 @@ Rectangle {
             ActionButton {
                 id: go
                 Layout.fillWidth: true; theme: page.theme
-                text: app.authBusy ? "Please wait…" : (page.registering ? "Request account" : "Sign in")
+                text: app.authBusy ? "Please wait…" : (page.changing ? (page.allowRegister ? "Request password change" : "Change password") : page.registering ? "Request account" : "Sign in")
                 enabled: !app.authBusy && email.text.length > 0 && password.text.length > 0
-                         && (!page.registering || name.text.length > 0)
-                onClicked: page.registering ? app.register(email.text, name.text, password.text)
+                         && (!page.registering || name.text.length > 0) && (!page.changing || newPassword.text.length >= 10)
+                onClicked: page.changing ? app.changePassword(email.text, password.text, newPassword.text)
+                                            : page.registering ? app.register(email.text, name.text, password.text)
                                             : app.signIn(email.text, password.text)
             }
             ActionButton {
-                visible: page.allowRegister
+                visible: page.allowRegister && !page.changing
                 Layout.fillWidth: true; theme: page.theme; outline: true; tone: page.theme.accentDark
                 text: page.registering ? "I already have an account" : "Request an account"
                 onClicked: page.registering = !page.registering
+            }
+            ActionButton {
+                objectName: "changePasswordToggle"; visible: !page.registering
+                Layout.fillWidth: true; theme: page.theme; outline: true; tone: page.theme.accentDark
+                text: page.changing ? "Back to sign in" : "Change password"
+                onClicked: { page.changing = !page.changing; password.text = ""; newPassword.text = "" }
             }
         }
     }

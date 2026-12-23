@@ -250,7 +250,8 @@ def test_chart_splits_confirmed_unconfirmed_and_failed(tmp_path, store):
 
 def test_dashboard_bridge_graph_lists_and_export(tmp_path, store, monkeypatch):
     from desktop import reports_bridge
-    from desktop.reports_bridge import ReportsBridge, SENDER_REPORT_PATH
+    from desktop.reports_bridge import ReportsBridge
+    from mail_engine.sender.sender_manager import SENDER_REPORT_PATH
     ids = seed(store)
     with BatchLedger(store.db) as ledger:
         batch(ledger, ids["a@example.test"], 3, True)
@@ -286,7 +287,9 @@ def test_dashboard_bridge_graph_lists_and_export(tmp_path, store, monkeypatch):
     opened = []
 
     def capture(workbook, output):
-        assert workbook == source and output == destination
+        assert workbook != source and output == destination
+        text = workbook.read_text(encoding="utf-8-sig")
+        assert SENDERS[0] in text and ",pw," not in text and "********" in text      # passwords never reach the image
         captures.append(workbook)
         output.parent.mkdir(exist_ok=True)
         output.write_bytes(f"capture {len(captures)}".encode())

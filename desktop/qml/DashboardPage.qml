@@ -394,7 +394,7 @@ Item {
             anchors.fill: parent; spacing: 10
             Text { text: "Print Report"; font.bold: true; font.pixelSize: 18; font.family: page.theme.font; color: page.theme.text }
             Small { Layout.fillWidth: true; wrapMode: Text.Wrap
-                   text: "Save a screenshot of the sender list, including passwords. Each export replaces Sender Report.png in the workspace’s Report folder." }
+                   text: "Save a screenshot of the sender list with the passwords hidden. Each export replaces Sender Report.png in the workspace’s Report folder." }
             RowLayout {
                 Layout.fillWidth: true; spacing: 8; visible: !credentials.unlocked
                 PasswordField { id: reportPassword; objectName: "reportPassword"; Layout.fillWidth: true

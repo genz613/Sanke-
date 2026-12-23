@@ -18,6 +18,7 @@ from unittest.mock import Mock, patch
 from PySide6.QtCore import QObject, QMetaObject
 from PySide6.QtQuick import QQuickWindow
 from desktop import automation_app as ui
+from desktop.consent import record_consent
 from desktop.workspace_setup import MARKER, WorkspaceLocator
 from engine_location import ENGINE
 from mail_engine import cli
@@ -39,7 +40,8 @@ auth = Mock(user_name="Dhruv Patel")
 locator = WorkspaceLocator(root / "config/workspace.json", [workspace], allow_temp=True)
 with patch.object(ui, "build_auth", return_value=auth), patch.object(ui, "WorkspaceLocator", return_value=locator):
     bridge = ui.create_bridge(root)
-assert bridge.mode == "live" and bridge.state == "idle"
+assert bridge.mode == "test" and bridge.state == "idle"      # never opens ready to send
+bridge.setMode("live")
 bridge.start()
 assert bridge.state == "idle" and "Sign in" in bridge.message
 bridge.signIn("tester@example.test", "synthetic")
@@ -88,13 +90,19 @@ with (patch("desktop.outlook_check.require_firefox"),
       patch.dict(sys.modules, {"win32com.client": None}),
       patch.object(cli, "_process_discovered_folders", intercept)):
     QMetaObject.invokeMethod(button, "clicked")
+    assert wait_for(lambda: "consent" in bridge.message, 10) and not calls and bridge.state == "idle"
+    evidence = root / "evidence.txt"
+    evidence.write_text("synthetic")
+    record_consent(workspace, basis="explicit_opt_in", evidence_path=evidence, optout_method="reply STOP",
+                   attested_by="Synthetic Tester", recipients_attested=1, key_path=root / "config/consent.key")
+    QMetaObject.invokeMethod(button, "clicked")
     assert wait_for(lambda: bool(calls), 10), bridge.message
     assert bridge.state == "running" and not button.property("enabled")
     bridge.start()
     pid, thread, folder, names = calls[0]
     assert pid == os.getpid() and thread != threading.get_ident()
     assert folder == str(workspace) and names == ["Dhruv Patel"]
-    assert len(calls) == 1 and auth.check.call_count == 1
+    assert len(calls) == 1 and auth.check.call_count == 2
     win.close()
     assert bridge.state == "stopping" and win.isVisible()
     release.set()

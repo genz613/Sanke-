@@ -6,6 +6,8 @@ The access token lives in memory only. The password is sent once per sign-in and
 import hashlib
 import json
 import socket
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -71,7 +73,8 @@ def _raise(status, body):
     if isinstance(detail, dict):
         raise AuthError(detail.get("code", "error"), detail.get("message", "Request failed."), status)
     if status == 422:
-        raise AuthError("invalid", "Check the e-mail address and use a password of at least 10 characters.", status)
+        raise AuthError("invalid", "Check the name and e-mail address, and use a password of at least 10 characters.",
+                        status)
     raise AuthError("error", "Request failed.", status)
 
 
@@ -80,8 +83,11 @@ class AuthClient:
         self._call, self._client = transport, client
         self.device_id, self.device_name = device_id, device_name
         self._token = None
+        self._renew_at = 0.0
+        self._lock = threading.Lock()
         self.user_name = ""
         self.role = ""
+        self.notice = ""                         # the server's words after a password change or request
 
     @property
     def signed_in(self):
@@ -96,17 +102,38 @@ class AuthClient:
     def login(self, email, password):
         data = self._do("POST", "/auth/login", {"email": email.strip(), "password": password, "client": self._client,
                                                  "device_id": self.device_id, "device_name": self.device_name})
-        self._token, self.user_name, self.role = data["access_token"], data.get("full_name", ""), data.get("role", "")
+        self._keep(data)
+        self.user_name, self.role = data.get("full_name", ""), data.get("role", "")
+
+    def _keep(self, data):
+        self._token = data["access_token"]
+        self._renew_at = time.monotonic() + data.get("expires_in", 0) / 2
+
+    def change_password(self, email, password, new_password):
+        data = self._do("POST", "/auth/change-password", {"email": email.strip(), "password": password,
+                                                          "new_password": new_password})
+        self.notice = data["message"]
 
     def register(self, email, full_name, password):
         self._do("POST", "/auth/register", {"email": email.strip(), "full_name": full_name.strip(), "password": password})
 
     def check(self):
-        """Re-validate the session. Raises AuthError (status 401/403) if access was withdrawn."""
+        """Re-validate the session. Raises AuthError (status 401/403) if access was withdrawn.
+        Halfway through its life the token is renewed, so a long run is not cut off when it expires."""
         self._do("GET", "/auth/me" if self._client == "automation" else "/admin/users?status=none", auth=True)
+        if self._client == "automation" and time.monotonic() >= self._renew_at:
+            old = self._token
+            try:
+                data = self._do("POST", "/auth/refresh", auth=True)
+            except AuthError:                        # still allowed until the token expires; the next check retries
+                return
+            with self._lock:
+                if self._token is old and old is not None:       # not signed out meanwhile
+                    self._keep(data)
 
     def sign_out(self):
-        self._token, self.user_name, self.role = None, "", ""
+        with self._lock:
+            self._token, self.user_name, self.role = None, "", ""
 
     # Admin API (Admin.exe)
     def get(self, path):

@@ -88,6 +88,36 @@ def test_admin_approves_registration_and_user_can_then_sign_in(world):
     assert user_login(http).status_code == 200
 
 
+def test_admin_approves_a_password_change(world):
+    http, bridge = world
+    http.post("/auth/register", json={"email": "u@example.com", "full_name": "U", "password": PW})
+    sign_in(bridge)
+    bridge.approveUser(bridge.users[0]["id"])
+    settle(bridge)
+    client = AuthClient(lambda m, p, b=None, t=None: (lambda r: (r.status_code, r.json()))(http.request(m, p, json=b)),
+                        device_id="PC-1", device_name="PC-1")
+    client.change_password("u@example.com", PW, "a-brand-new-password")
+    assert client.notice.startswith("Request sent.") and user_login(http).status_code == 200
+    bridge.refresh()
+    assert wait_for(lambda: len(bridge.passwordRequests) == 1)
+    row = bridge.passwordRequests[0]
+    bridge.approvePassword(row["id"], row["requested_at"])
+    assert wait_for(lambda: bridge.passwordRequests == [] and not bridge.authBusy)
+    assert bridge.message == "u@example.com now signs in with the new password."
+    assert user_login(http).status_code == 401
+    client.login("u@example.com", "a-brand-new-password")
+
+
+def test_admin_app_still_loads_from_a_server_without_password_requests(world):
+    _, bridge = world
+    call = bridge._auth._call
+    bridge._auth._call = lambda m, path, *a: ((404, {"detail": "Not Found"}) if "password-requests" in path
+                                              else call(m, path, *a))
+    sign_in(bridge)
+    settle(bridge)
+    assert bridge.passwordRequests == [] and bridge.refreshStatus.startswith("Updated")
+
+
 def test_admin_approves_device_transfer_and_can_remove_and_release(world):
     http, bridge = world
     http.post("/auth/register", json={"email": "u@example.com", "full_name": "U", "password": PW})
@@ -197,7 +227,7 @@ def test_admin_makes_no_calls_on_its_own(world):
     assert len(bridge.calls) == before
     bridge.refresh()
     settle(bridge)
-    assert len(bridge.calls) == before + 4               # users, devices, audit, summary
+    assert len(bridge.calls) == before + 5               # users, devices, audit, summary, password requests
 
 
 def test_expired_admin_session_returns_to_sign_in(world):

@@ -66,8 +66,10 @@ class AdminBridge(QObject):
         super().__init__(parent)
         self._auth = auth
         self._signed_in = self._busy = False
+        self._session = 0                        # changes at every sign-out; late replies are dropped
         self._auth_message = self._message = ""
         self._users, self._requests, self._audit, self._summary = [], [], [], {}
+        self._password_requests = []
         self._detail = {}
         self._refresh_status = ""
         self._filter, self._search = "all", ""
@@ -84,23 +86,32 @@ class AdminBridge(QObject):
             return
         self._busy = True
         self.authChanged.emit()
+        session = self._session
 
         def go():
             try:
                 payload, err = work(), None
             except AuthError as exc:
                 payload, err = None, exc
-            self._results.put((action, payload, err))
+            self._results.put((session, action, payload, err))
             self._wake.emit()
         threading.Thread(target=go, daemon=True).start()
 
     def _load(self):
         a = self._auth
         return (a.get("/admin/users"), a.get("/admin/device-requests"), a.get("/admin/audit?limit=100"),
-                a.get(f"/admin/summary?tz_offset_minutes={_tz_offset_minutes()}"))
+                a.get(f"/admin/summary?tz_offset_minutes={_tz_offset_minutes()}"), self._load_password_requests())
+
+    def _load_password_requests(self):
+        try:
+            return [dict(r, requested=_local(r["requested_at"])) for r in self._auth.get("/admin/password-requests")]
+        except AuthError as exc:
+            if exc.status == 404:                # a server from before this feature
+                return []
+            raise
 
     def _set_data(self, payload):
-        users, self._requests, self._audit, self._summary = payload
+        users, self._requests, self._audit, self._summary, self._password_requests = payload
         # Registrations waiting for approval first, then everyone else in sign-up order.
         self._users = sorted((_user_row(u) for u in users), key=lambda u: (u.get("status") != "pending", u.get("created_at", "")))
         self.dataChanged.emit()
@@ -108,8 +119,7 @@ class AdminBridge(QObject):
         self.refreshChanged.emit()
 
     def _lost_session(self, err):
-        self._signed_in = False
-        self._auth.sign_out()
+        self.signOut()
         self._auth_message = str(err)
 
     @Slot()
@@ -120,15 +130,21 @@ class AdminBridge(QObject):
             except queue.Empty:
                 return
 
-    def _on_done(self, action, payload, err):
+    def _on_done(self, session, action, payload, err):
+        if session != self._session:
+            return
         self._busy = False
+        if action == "password":
+            self._auth_message = self._auth.notice if err is None else str(err)
+            self.authChanged.emit()
+            return
         if err is not None:
             if action == "signin":
                 self._auth_message = str(err)
+            elif err.status in (401, 403):                         # session withdrawn or expired
+                self._lost_session(err)
             else:
                 self._message = str(err)
-                if err.status in (401, 403):                       # session withdrawn or expired
-                    self._lost_session(err)
             self.authChanged.emit()
             self.messageChanged.emit()
             return
@@ -167,6 +183,10 @@ class AdminBridge(QObject):
     @Property(str, notify=authChanged)
     def authMessage(self):
         return self._auth_message
+
+    @Property(bool, notify=authChanged)
+    def authMessageOk(self):
+        return self._auth_message.startswith(("Password changed.", "Request sent."))
 
     @Property(str, notify=authChanged)
     def userName(self):
@@ -216,6 +236,11 @@ class AdminBridge(QObject):
         return self._requests
 
     @Property("QVariantList", notify=dataChanged)
+    def passwordRequests(self):
+        """Users waiting for a new password: who and when, never the password."""
+        return self._password_requests
+
+    @Property("QVariantList", notify=dataChanged)
     def audit(self):
         return self._audit
 
@@ -234,14 +259,21 @@ class AdminBridge(QObject):
     def signIn(self, email, password):
         self._run("signin", lambda: self._auth.login(email, password))
 
+    @Slot(str, str, str)
+    def changePassword(self, email, password, new_password):
+        self._run("password", lambda: self._auth.change_password(email, password, new_password))
+
     @Slot()
     def signOut(self):
         if self._auth is not None:
             self._auth.sign_out()
-        self._signed_in = False
-        self._refresh_status = ""
+        self._session += 1
+        self._signed_in = self._busy = False
+        self._message = self._refresh_status = ""
+        self.messageChanged.emit()
         self.refreshChanged.emit()
         self._users, self._requests, self._audit, self._summary, self._detail = [], [], [], {}, {}
+        self._password_requests = []
         self.authChanged.emit()
         self.dataChanged.emit()
         self.detailChanged.emit()
@@ -309,6 +341,22 @@ class AdminBridge(QObject):
     @Slot(int)
     def revokeDevice(self, user_id):
         self._act(f"/admin/users/{user_id}/revoke-device")
+
+    @Slot(int)
+    def resetPassword(self, user_id):
+        self._act(f"/admin/users/{user_id}/reset-password",
+                  done="Temporary password for {email}: {temporary_password}  Give it to them privately. It is shown "
+                       "only once, and they must choose a new password before they can sign in.")
+
+    @Slot(int, str)
+    def approvePassword(self, user_id, requested_at):
+        self._act(f"/admin/users/{user_id}/approve-password", {"requested_at": requested_at},
+                  done="{email} now signs in with the new password.")
+
+    @Slot(int, str)
+    def rejectPassword(self, user_id, requested_at):
+        self._act(f"/admin/users/{user_id}/reject-password", {"requested_at": requested_at},
+                  done="Request rejected. {email} keeps the current password.")
 
     @Slot(int)
     def approveTransfer(self, request_id):

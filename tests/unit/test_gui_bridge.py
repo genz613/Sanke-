@@ -98,7 +98,7 @@ def test_live_start_requires_an_account_workspace(qapp, tmp_path):
     b.setMode("live")
     assert b.mode == "live"
     b.start()
-    assert b.state == "idle" and "verify your workspace" in b.message
+    assert wait_for(lambda: "verify your workspace" in b.message) and b.state == "idle"
 
 
 def test_workspace_creation_and_validation(bridge):
@@ -209,4 +209,4 @@ def test_browser_test_start_is_refused_with_a_clear_message_when_firefox_is_miss
     b.signIn("a@example.com", "x")
     assert wait_for(lambda: b.signedIn)
     b.start()
-    assert "Firefox is not installed" in b.message and b.state == "idle"
+    assert wait_for(lambda: "Firefox is not installed" in b.message) and b.state == "idle"

@@ -2,14 +2,15 @@
 
 import os
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
-from PySide6.QtCore import Property, QObject, Signal, Slot
+from PySide6.QtCore import Property, QObject, QTimer, Signal, Slot
 
 from desktop import reports, sender_admin, workspace_snapshot
 from desktop.workspace_manager import campaign_paths
-from mail_engine.sender.sender_manager import SENDER_REPORT_PATH, SenderManager
 
 STATE_LABELS = {
     "ready": "Ready", "completed": "Completed today", "limit_reached": "Limit reached today",
@@ -25,21 +26,34 @@ def _shift_month(value, delta):
     return f"{y:04d}-{m:02d}"
 
 
+def _build_dashboard(root, today):
+    """Reads every list and database in the workspace; about a second for a 50,000-row Excel list."""
+    data, snapshot = reports.dashboard(root, today), workspace_snapshot.build(root, today)
+    if data:
+        data["cards"] = snapshot["totals"]               # User Dashboard cards: local workspace files only
+    return data, snapshot
+
+
 class ReportsBridge(QObject):
     changed = Signal()
     dashboardChanged = Signal()
 
     def __init__(self, root_provider, parent=None, today=None, report_unlocked=lambda: False,
-                 engine_idle=lambda: True):
+                 engine_idle=lambda: True, background=False):
         super().__init__(parent)
         self._report_unlocked = report_unlocked
         self._engine_idle = engine_idle
         self._chart, self._chart_kind, self._chart_campaign = {}, "week", ""
-        self._chart_anchor = today or date.today().isoformat()
+        self._chart_anchor = ""                      # "" follows today, also after midnight
         self._root_provider = root_provider          # returns the signed-in workspace root, or "" when none
         self._today = today                          # injectable for tests
         self._campaigns, self._campaign = [], ""
-        self._kind, self._value = "day", self._now()
+        self._kind, self._value, self._seen_day = "day", self._now(), self._now()
+        self._pool = ThreadPoolExecutor(max_workers=1) if background else None
+        self._future, self._future_root, self._again = None, "", False
+        self._timer = QTimer(self)
+        self._timer.setInterval(40)
+        self._timer.timeout.connect(self._finish)
         self._rows, self._summary, self._series, self._activity = [], reports.totals([]), [], []
         self._message = ""
         self._dashboard = {}
@@ -96,12 +110,33 @@ class ReportsBridge(QObject):
     def refreshDashboard(self):
         """Whole-workspace figures for the Dashboard page; empty (all zeros) before sign-in."""
         root = self._root_provider()
-        data = reports.dashboard(root, self._now()) if root else {}
-        self._snapshot = workspace_snapshot.build(root, self._now()) if root else {"totals": {}, "senders": []}
-        if data:
-            data["cards"] = self._snapshot["totals"]     # User Dashboard cards: local workspace files only
-        self._dashboard = data
-        self._reload_chart()                            # emits dashboardChanged
+        if not root:
+            self._show({}, {"totals": {}, "senders": []})
+        elif self._pool is None:
+            self._show(*_build_dashboard(root, self._now()))
+        elif self._future is not None:
+            self._again = True                           # one more pass after the current one
+        else:
+            self._future_root = root
+            self._future = self._pool.submit(_build_dashboard, root, self._now())
+            self._timer.start()
+            if not self._chart:
+                self._reload_chart()                     # quick; the slower lists follow
+
+    def _finish(self):
+        if not self._future.done():
+            return
+        self._timer.stop()
+        future, self._future = self._future, None
+        again, self._again = self._again, False
+        if self._root_provider() == self._future_root:   # not signed out or switched meanwhile
+            self._show(*future.result())
+        if again:
+            self.refreshDashboard()
+
+    def _show(self, data, snapshot):
+        self._dashboard, self._snapshot = data, snapshot
+        self._reload_chart()                             # emits dashboardChanged
 
     @Slot(str, str, result="QVariantList")
     def problems(self, kind, search):
@@ -123,8 +158,8 @@ class ReportsBridge(QObject):
 
     def _reload_chart(self):
         root = self._root_provider()
-        self._chart = (reports.chart(root, self._chart_kind, self._chart_anchor, self._chart_campaign) if root
-                       else {})
+        self._chart = (reports.chart(root, self._chart_kind, self._chart_anchor or self._now(),
+                                     self._chart_campaign) if root else {})
         self.dashboardChanged.emit()
 
     @Slot(str)
@@ -136,7 +171,7 @@ class ReportsBridge(QObject):
     @Slot(int)
     def shiftChart(self, delta):
         """Previous (-1) or next (+1) week, month or year."""
-        d = date.fromisoformat(self._chart_anchor)
+        d = date.fromisoformat(self._chart_anchor or self._now())
         if self._chart_kind == "week":
             d = date.fromordinal(d.toordinal() + 7 * delta)
         elif self._chart_kind == "month":
@@ -148,7 +183,7 @@ class ReportsBridge(QObject):
 
     @Slot()
     def chartToday(self):
-        self._chart_anchor = self._now()
+        self._chart_anchor = ""
         self._reload_chart()
 
     @Slot(str)
@@ -175,7 +210,8 @@ class ReportsBridge(QObject):
 
     @Slot(bool, result=str)
     def saveSenderReport(self, to_printer):
-        """Capture the signed-in campaign's sheet, then print it or open its folder."""
+        """Capture the signed-in campaign's sheet with the passwords hidden, then print it or open its folder."""
+        from mail_engine.sender.sender_manager import SENDER_REPORT_PATH, SenderManager
         root = self._root_provider()
         if not root or not self._report_unlocked():
             return "Confirm your account password first."
@@ -194,7 +230,8 @@ class ReportsBridge(QObject):
 
         destination = Path(root) / SENDER_REPORT_PATH
         try:
-            SenderManager.capture_sender_sheet(source, destination)
+            with TemporaryDirectory(prefix="sender-report-") as folder:
+                SenderManager.capture_sender_sheet(sender_admin.masked_copy(source, folder), destination)
         except ImportError:
             return "The Excel screenshot components are missing from this installation."
         except OSError:
@@ -217,6 +254,9 @@ class ReportsBridge(QObject):
         root = self._root_provider()
         self._campaigns = reports.campaign_databases(root) if root else []
         names = [n for n, _ in self._campaigns]
+        if self._value == self._seen_day[:len(self._value)]:       # was showing today: move on after midnight
+            self._value = self._now()[:len(self._value)]
+        self._seen_day = self._now()
         if self._campaign not in names:
             self._campaign = names[0] if names else ""
         self._load()

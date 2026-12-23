@@ -133,7 +133,7 @@ def _prepare_import(campaign_dir, source, *, replace):
         existing = {str(r[cur_col]).strip().lower() for r in cur_rows if cur_col < len(r)}
     headers, rows, col = _read(source)
     first_row = 2 if headers is not None else 1
-    valid, invalid, dupes = _scan(rows, col, first_row, strict=replace)
+    valid, invalid, dupes = _scan(rows, col, first_row, strict=True)
     excluded = _excluded(campaign_dir)
     new, already, skipped, selected_rows = [], [], [], []
     for number, email in valid:

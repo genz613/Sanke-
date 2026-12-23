@@ -1,5 +1,6 @@
 """Password hashing and signed access tokens."""
 
+import secrets
 from datetime import datetime, timedelta, timezone
 
 import jwt
@@ -15,6 +16,10 @@ MIN_PASSWORD = 10
 
 def hash_password(password):
     return _hasher.hash(password)
+
+
+def temporary_password():
+    return secrets.token_urlsafe(12)
 
 
 def verify_password(password, stored):
