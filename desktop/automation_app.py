@@ -22,7 +22,7 @@ from desktop.credential_bridge import CredentialBridge
 from desktop.list_campaign import ListCampaign
 from desktop.recipients_bridge import RecipientsBridge
 from desktop.reports_bridge import ReportsBridge
-from desktop.schedules_bridge import SchedulesBridge
+from desktop.schedules_bridge import SchedulesBridge, schedule_key
 from desktop.senders_bridge import SendersBridge
 from desktop.workspace_setup import WorkspaceLocator
 
@@ -62,7 +62,7 @@ def create_engine(bridge, *, schedule_path=None):
         schedule_path if schedule_path is not None else engine_settings._SCHEDULES_PATH,
         authorized=lambda: bridge.stage == "dashboard",
         idle=lambda: bridge.canStart and not bridge.checkRunning,
-        folder_provider=lambda: engine_settings.schedule_folder_key(bridge.schedule_campaign),
+        folder_provider=lambda: schedule_key(bridge.schedule_campaign),
         on_saved=apply_schedule if schedule_path is None else None,
     )
     bridge.authChanged.connect(engine._schedules.clear)
@@ -80,7 +80,7 @@ def create_engine(bridge, *, schedule_path=None):
     engine._credentials = CredentialBridge(signed_in_root, confirm)
     bridge.authChanged.connect(engine._credentials.lock)          # any sign-in change closes access
     engine._reports = ReportsBridge(signed_in_root, report_unlocked=lambda: engine._credentials.unlocked,
-                                    engine_idle=lambda: bridge.canStart)
+                                    engine_idle=lambda: bridge.canStart, background=True)
     engine.rootContext().setContextProperty("app", bridge)
     engine.rootContext().setContextProperty("reports", engine._reports)
     engine.rootContext().setContextProperty("senders", engine._senders)
@@ -99,10 +99,9 @@ def create_application():
 
 def create_bridge(root):
     config = root / "config"
-    bridge = AppBridge(root / "workspace", allow_live=True,
-                       auth=build_auth(root), locator=WorkspaceLocator(config / "workspace.json"))
-    bridge.setMode("live")
-    return bridge
+    # Always opens in test mode. Live mode is a deliberate switch, and Start then needs a verified consent record.
+    return AppBridge(root / "workspace", config / "consent.key", allow_live=True,
+                     auth=build_auth(root), locator=WorkspaceLocator(config / "workspace.json"))
 
 
 def main():

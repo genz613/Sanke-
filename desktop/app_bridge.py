@@ -7,6 +7,7 @@ signals carrying Python objects across threads crashed the test process.)
 
 import queue
 import threading
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -15,7 +16,9 @@ from PySide6.QtCore import Property, QObject, QTimer, QUrl, Signal, Slot
 from desktop import workspace_snapshot
 from desktop.auth_client import AuthError
 from desktop.browser_test_engine import make_browser_test_runner
+from desktop.consent import verify_consent
 from desktop.engine_controller import EngineBusy, EngineController, EngineState, StartRefused
+from desktop.schedules_bridge import schedule_problem
 from desktop.simulated_engine import make_simulated_runner
 from desktop.workspace_manager import WorkspaceError, WorkspaceManager
 from desktop.workspace_setup import FAILED_FOLDER, KINDS, SetupError, check, import_file, is_temporary, rename_campaign
@@ -29,12 +32,20 @@ _MAX_LOG = 2000
 _BUSY = (EngineState.RUNNING, EngineState.PAUSED, EngineState.STOPPING)
 _DONE = (EngineState.FINISHED, EngineState.STOPPED, EngineState.ERROR)
 PAUSED_TEXT = "Account Paused by Administrator"
+_RETRY_AFTER = (2, 10)                           # seconds, when the server cannot be reached
 
 
 def _send_snapshot(root, auth, then=None):
     try:
         body = workspace_snapshot.payload(workspace_snapshot.build(root), datetime.now().astimezone().isoformat())
-        auth.post("/stats/snapshot", body)
+        for delay in (*_RETRY_AFTER, None):
+            try:
+                auth.post("/stats/snapshot", body)
+                break
+            except AuthError as exc:
+                if delay is None or 0 < exc.status < 500:         # refused: sending it again will not help
+                    raise
+            time.sleep(delay)
     except Exception:                            # noqa: BLE001 never blocks the app; the next sign-in retries
         pass
     if then is not None:
@@ -57,18 +68,22 @@ class AppBridge(QObject):
         super().__init__(parent)
         self._root = Path(workspace_root)
         self._campaign = ""
-        self._allow_live = allow_live
+        self._key_path = key_path            # seals consent records; None = live runs are always refused
+        self._allow_live = allow_live        # account workspace layout, and live mode may be selected
         self._browser_test = browser_test   # Test mode drives a real Firefox on a local page
         self._auth = auth                    # None = server not configured: nothing can start
         self._signed_in = False
         self._auth_busy = self._checking = False
+        self._starting = False               # the server is being asked whether this account may start
+        self._session = 0                    # changes at every sign-in and sign-out; late replies are dropped
+        self._held = 0
         self._auth_message = ""
         self._auth_ok = False
         self._account_paused = False         # the login screen shows the administrator-pause banner
         self._admin_paused = False           # paused while a run was going: sign out once it ends
         self._synced = False                 # the dashboard snapshot is sent once per sign-in
         self._locator = locator              # None = no per-user workspace check (workspace_root is used as is)
-        self._owner = self._pending_email = ""
+        self._owner = self._pending_email = self._log_owner = ""
         self._pending = False                # sign-in refused: computer or account awaits approval
         self._ws_ready = locator is None
         self._setup_mode = "first"
@@ -145,6 +160,12 @@ class AppBridge(QObject):
             raise StartRefused("Live run blocked: the workspace is missing required files.")
         if is_temporary(self._root) and not self._locator._allow_temp:
             raise StartRefused("Live run blocked: the workspace is in a temporary folder.")
+        problem = schedule_problem(self._campaign, datetime.now().strftime("%A"))
+        if problem:
+            raise StartRefused("Live run blocked: " + problem)
+        ok, reasons = verify_consent(self._root, self._key_path) if self._key_path else (False, ["not set up"])
+        if not ok:
+            raise StartRefused("Live run blocked, recipient consent is not verified: " + "; ".join(reasons) + ".")
         self._firefox_guard()
         self._bind_engine_root()
 
@@ -155,18 +176,22 @@ class AppBridge(QObject):
             engine_config.set_workspace_root(str(self._root))
 
     def _poll_tick(self):
-        if self._engine.state in (EngineState.PAUSED, EngineState.STOPPING):
+        held = self._engine.paused_workers if self._engine.state in (EngineState.PAUSED, EngineState.STOPPING) else 0
+        if held != self._held:
+            self._held = held
             self.stateChanged.emit()
 
     # ------------------------------------------------------------------ authentication
     def _run_in_thread(self, action, work):
+        session = self._session
+
         def run():
             try:
                 work()
                 err = None
             except AuthError as exc:
                 err = exc
-            self._post("auth", (action, err))
+            self._post("auth", (action, err, session))
         threading.Thread(target=run, daemon=True).start()
 
     def _auth_task(self, action, work):
@@ -186,8 +211,12 @@ class AppBridge(QObject):
             self._checking = True
             self._run_in_thread("check", self._auth.check)
 
+    def _end_session(self):
+        self._session += 1
+        self._signed_in = self._starting = self._checking = False
+
     def _sign_out_because(self, message, paused=False):
-        self._signed_in = False
+        self._end_session()
         self._ws_ready = self._locator is None
         self._auth.sign_out()
         self._auth_message, self._auth_ok, self._account_paused = message, False, paused
@@ -195,8 +224,19 @@ class AppBridge(QObject):
         self.authChanged.emit()
         self.stateChanged.emit()
 
-    def _on_auth_result(self, action, err):
-        if action in ("check", "runend"):
+    def _on_auth_result(self, action, err, session=None):
+        if session is not None and session != self._session:
+            return                                               # the reply belongs to a session that has ended
+        if action == "start":
+            self._starting = False
+            self.stateChanged.emit()
+            if err is None:
+                self._begin_run()
+                return
+            if err.status not in (401, 403):
+                self._set_message("The authorization server could not be reached: " + str(err))
+                return
+        if action in ("check", "runend", "start"):
             self._checking = self._checking and action != "check"
             if not self._signed_in or err is None or err.status not in (401, 403):
                 return                                           # still allowed; network trouble is ignored
@@ -209,8 +249,8 @@ class AppBridge(QObject):
                     return
                 self._sign_out_because(PAUSED_TEXT, paused=True)
                 return
-            self._engine.stop()                                  # removed or withdrawn: stop at once
-            self._sign_out_because("Access was withdrawn: " + str(err))
+            self._engine.stop()                                  # removed, withdrawn or expired: stop at once
+            self._sign_out_because(str(err) if err.code == "token_expired" else "Access was withdrawn: " + str(err))
             return
         self._auth_busy = False
         if err is not None:
@@ -219,11 +259,19 @@ class AppBridge(QObject):
                 self._pending = True
             self._account_paused = err.code == "account_paused"
         elif action == "signin":
+            self._session += 1
+            if self._pending_email != self._log_owner:           # never show one user's log to the next
+                self._log.clear()
+                self.logChanged.emit()
+                self._set_message("")
+            self._log_owner = self._pending_email
             self._signed_in, self._auth_message, self._pending = True, "", False
             self._account_paused = self._admin_paused = self._synced = False
             self._owner = self._pending_email
             self._check_workspace()
             self._sync_snapshot()
+        elif action == "password":
+            self._auth_ok, self._auth_message = True, self._auth.notice
         else:
             self._auth_ok = True
             self._auth_message = ("Request received. If this e-mail is not already registered, it now waits under "
@@ -275,27 +323,28 @@ class AppBridge(QObject):
         self._synced = True
         # The thread holds no reference to this QObject unless it must report back: a bridge released
         # while a worker still held it was destroyed on that worker thread (Qt crash).
-        post = (lambda: self._post("auth", ("runend", then))) if then is not None else None
+        session = self._session
+        post = (lambda: self._post("auth", ("runend", then, session))) if then is not None else None
         threading.Thread(target=_send_snapshot, args=(self._root, self._auth, post), daemon=True).start()
 
     def _after_run(self):
         """A run ended: ask the server once whether the account is still allowed (and send results if paused)."""
         if self._auth is None or not self._signed_in:
             return
-        auth = self._auth
+        auth, session = self._auth, self._session
 
         def run():
             try:
                 status = auth.get("/auth/status").get("status")
             except AuthError as exc:
-                self._post("auth", ("runend", exc))
+                self._post("auth", ("runend", exc, session))
                 return
             except Exception:                    # noqa: BLE001 server unreachable: the next start checks again
                 return
             if status == "paused":
                 self._post("snapshot", AuthError("account_paused", PAUSED_TEXT, 403))
             else:
-                self._post("auth", ("runend", None))
+                self._post("auth", ("runend", None, session))
         threading.Thread(target=run, daemon=True).start()
 
     def _set_message(self, text):
@@ -396,8 +445,8 @@ class AppBridge(QObject):
 
     @Property(bool, notify=stateChanged)
     def canStart(self):
-        return self._engine.state in (EngineState.IDLE, EngineState.FINISHED,
-                                      EngineState.STOPPED, EngineState.ERROR)
+        return not self._starting and self._engine.state in (EngineState.IDLE, EngineState.FINISHED,
+                                                              EngineState.STOPPED, EngineState.ERROR)
 
     @Property(bool, notify=stateChanged)
     def canPause(self):
@@ -442,7 +491,7 @@ class AppBridge(QObject):
     # -------------------------------------------------------------------- slots
     @Slot(str)
     def setMode(self, mode):
-        if self._engine.state in (EngineState.RUNNING, EngineState.PAUSED, EngineState.STOPPING):
+        if self._engine.state in _BUSY or self._starting:
             self._set_message("Stop the current run before changing mode.")
             return
         if mode == "live" and not self._allow_live:
@@ -458,6 +507,10 @@ class AppBridge(QObject):
 
     @Slot(str, str)
     def signIn(self, email, password):
+        if self._engine.state in _BUSY:                          # a withdrawn run still reaching its safe point
+            self._auth_message, self._auth_ok = "The previous run is still stopping. Try again in a moment.", False
+            self.authChanged.emit()
+            return
         self._account_paused = False
         self._pending_email = email.strip().lower()
         self._auth_task("signin", lambda: self._auth.login(email, password))
@@ -586,6 +639,10 @@ class AppBridge(QObject):
     def register(self, email, full_name, password):
         self._auth_task("register", lambda: self._auth.register(email, full_name, password))
 
+    @Slot(str, str, str)
+    def changePassword(self, email, password, new_password):
+        self._auth_task("password", lambda: self._auth.change_password(email, password, new_password))
+
     @Slot()
     def signOut(self):
         if self._engine.state in _BUSY or self.checkRunning:
@@ -593,10 +650,11 @@ class AppBridge(QObject):
             return
         if self._auth is not None:
             self._auth.sign_out()
-        self._signed_in = False
+        self._end_session()
         self._ws_ready = self._locator is None
         self.authChanged.emit()
         self.setupChanged.emit()
+        self.stateChanged.emit()
 
     @Slot()
     def start(self):
@@ -606,17 +664,17 @@ class AppBridge(QObject):
         if self.checkRunning:
             self._set_message("Stop the Outlook check before starting automation.")
             return
-        if self._engine.state in _BUSY:
+        if self._engine.state in _BUSY or self._starting:
             return
-        if self._auth is not None:
-            try:
-                self._auth.check()                       # one call: a paused or removed account cannot start
-            except AuthError as exc:
-                if exc.status in (401, 403):
-                    self._on_auth_result("check", exc)
-                else:
-                    self._set_message("The authorization server could not be reached: " + str(exc))
-                return
+        self._starting = True
+        self._set_message("")
+        self.stateChanged.emit()
+        self._run_in_thread("start", self._auth.check)   # one call: a paused or removed account cannot start
+
+    def _begin_run(self):
+        if self.checkRunning:
+            self._set_message("Stop the Outlook check before starting automation.")
+            return
         try:
             self._log.clear()
             self.logChanged.emit()
@@ -652,7 +710,7 @@ class AppBridge(QObject):
             return refuse("Enter the test account's e-mail and password.")
         if not owned:
             return refuse("Tick the box to confirm this is your own test account.")
-        if self._engine.state in _BUSY or self.checkRunning:
+        if self._engine.state in _BUSY or self._starting or self.checkRunning:
             return refuse("Stop the running automation first.")
         try:
             require_firefox()

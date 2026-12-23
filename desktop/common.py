@@ -18,7 +18,11 @@ def project_root():
 
 
 def read_auth_url(root):
-    """AUTOMATION_AUTH_URL, else config/auth.json {"url": ...}; None if unset."""
+    """A packaged app uses only the address compiled into it, so approval cannot be bypassed by editing a file.
+    From source: AUTOMATION_AUTH_URL, else config/auth.json {"url": ...}; None if unset."""
+    if getattr(sys, "frozen", False):
+        from desktop._release import AUTH_URL  # written by packaging/build_desktop.py
+        return AUTH_URL
     url = os.environ.get("AUTOMATION_AUTH_URL")
     cfg = root / "config" / "auth.json"
     if not url and cfg.exists():

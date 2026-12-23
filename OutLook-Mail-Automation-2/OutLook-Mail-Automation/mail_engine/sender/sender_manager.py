@@ -288,7 +288,7 @@ class SenderManager:
     # --------------------------------------------------------------------
     @staticmethod
     def capture_sender_sheet(source, destination):
-        """Save the populated range of the first sender sheet as a PNG."""
+        """Save the populated range of the first sender sheet as a PNG, without its password columns."""
         import time
 
         import pythoncom
@@ -315,6 +315,9 @@ class SenderManager:
             last_row = min(sheet.Cells(sheet.Rows.Count, "A").End(-4162).Row + 4, sheet.Rows.Count)
             last_col = sheet.Cells(1, sheet.Columns.Count).End(-4159).Column
             target_range = sheet.Range(sheet.Cells(1, 1), sheet.Cells(last_row, last_col))
+            for col in range(1, last_col + 1):
+                if any(word in str(sheet.Cells(1, col).Value or "").lower() for word in ("pass", "pwd")):
+                    sheet.Columns(col).Hidden = True  # Read-only copy in Excel; the file is not changed.
 
             before = win32clipboard.GetClipboardSequenceNumber()
             excel_pid = win32process.GetWindowThreadProcessId(excel.Hwnd)[1]

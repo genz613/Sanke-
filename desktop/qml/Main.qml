@@ -127,8 +127,8 @@ ApplicationWindow {
                         + "(Outlook confirmed the send; this is not proof of inbox delivery), not confirmed (outcome unknown) and "
                         + "failed (not sent). Test-mode runs are simulated and never counted.\n"
                         + "- **Edit Report** changes the period, dates, campaign and which parts of the graph are shown. "
-                        + "**Print Report** captures the sender list, including passwords, after you confirm your account password. "
-                        + "Print Report and completed runs replace the image in the workspace’s Report folder.\n"
+                        + "**Print Report** captures the sender list with the passwords hidden, after you confirm your account password. "
+                        + "It replaces the image in the workspace’s Report folder. The image a completed live run saves there still shows passwords.\n"
                         + "- **List of Used Senders**: accounts the automation has used, with their status and last activity.\n"
                         + "- **List of Blocked / Problem / Limit Reached**: accounts that need attention. Click a part of the "
                         + "third card, or use the filter, to narrow it. Passwords stay hidden until you confirm your own "
@@ -139,7 +139,7 @@ ApplicationWindow {
                         + "Previously excluded recipients stay excluded.\n\n"
                         + "### Logs and Reports\n**Logs** shows the live run log. **Reports** shows per-sender figures for one "
                         + "campaign and one day or month.\n\n"
-                        + "### Test mode and live mode\nIn test mode nothing is sent. Live mode runs one campaign for "
+                        + "### Test mode and live mode\nThe app opens in test mode, where nothing is sent. Live mode needs a recorded recipient consent and a sending schedule for today. It runs one campaign for "
                         + "the signed-in user using the files directly in the workspace.\n\n"
                         + "### Signing out\n**Sign out** ends your session. A running automation must be stopped first. If your "
                         + "administrator pauses your account, a running automation finishes safely and you are signed out."
@@ -150,7 +150,7 @@ ApplicationWindow {
 
     LoginPage {
         anchors.fill: parent; theme: theme; visible: app.stage === "login"
-        blurb: app.authConfigured ? "" : "Set the login server URL in config/auth.json and restart Automation."
+        blurb: app.authConfigured ? "" : "This copy has no sign-in server address. Ask for a new copy of Automation."
     }
     PendingPage { anchors.fill: parent; theme: theme; visible: app.stage === "pending" }
     SetupWizard { objectName: "setupWizard"; anchors.fill: parent; theme: theme; visible: app.stage === "setup" }

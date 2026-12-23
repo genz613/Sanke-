@@ -144,6 +144,14 @@ def run_cli(retry_verified=False, *, campaign=None):
             print(f"❌ Folder not found: {config.DATA_DIR}. Skipping.")
             return
 
+        if config.DAILY_RECIPIENT_CAP is None:
+            message = (f"No sending schedule is set for {folder_name!r} on {time.strftime('%A')}, "
+                       "so there is no daily recipient cap.")
+            if campaign is not None:
+                raise ValueError(message)
+            print(f"❌ {message} Skipping.")
+            return
+
         # Announced once the folder is confirmed to exist, so a skipped folder
         # never claims to have started. Pairs with the summary banner printed
         # when the folder finishes.

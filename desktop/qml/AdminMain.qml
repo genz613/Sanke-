@@ -14,9 +14,11 @@ ApplicationWindow {
 
     Theme { id: theme }
     readonly property var appTheme: theme   // for delegates, where "theme" names their own property
-    // 0: dashboard / user list (filtered by section), 1: devices, 2: audit log, 3: one user's details
+    // 0: dashboard / user list (filtered by section), 1: devices, 2: audit log, 3: one user's details,
+    // 4: password change requests
     property int pageIndex: 0
     property var pendingAct: null      // {op, id, text, reason}
+    property string passwordStamp: ""  // when the password request being approved was made
     readonly property var sections: ({ all: "All Users", active: "Active Users Today", approved: "Approved Users",
                                        pending: "Not Approved Users", blocked: "Blocked Users", paused: "Paused Users" })
 
@@ -56,6 +58,8 @@ ApplicationWindow {
                             Layout.topMargin: 8; Layout.bottomMargin: 8 }
                 NavButton { objectName: "navDevices"; theme: theme; text: "Devices (" + app.requests.length + ")"
                             Layout.fillWidth: true; current: win.pageIndex === 1; onClicked: win.pageIndex = 1 }
+                NavButton { objectName: "navPasswords"; theme: theme; text: "Password Requests (" + app.passwordRequests.length + ")"
+                            Layout.fillWidth: true; current: win.pageIndex === 4; onClicked: win.pageIndex = 4 }
                 NavButton { objectName: "navAudit"; theme: theme; text: "Audit Log"; Layout.fillWidth: true
                             current: win.pageIndex === 2; onClicked: win.pageIndex = 2 }
                 Item { Layout.fillHeight: true }
@@ -76,7 +80,7 @@ ApplicationWindow {
                 Layout.fillWidth: true; spacing: 10
                 Text { Layout.fillWidth: true; elide: Text.ElideRight; color: theme.text; font.bold: true
                        font.family: theme.font; font.pixelSize: 30
-                       text: ["Admin Dashboard", "Device transfer requests", "Audit Log", "User details"][win.pageIndex] }
+                       text: ["Admin Dashboard", "Device transfer requests", "Audit Log", "User details", "Password change requests"][win.pageIndex] }
                 ActionButton { objectName: "pauseAllButton"; theme: theme; text: "Pause All"; tone: theme.warn
                                visible: win.pageIndex === 0; enabled: win.count("approved") > 0 && !app.authBusy
                                onClicked: win.ask("pauseAll", 0, "Pause all " + win.count("approved") + " approved user(s)? "
@@ -90,7 +94,8 @@ ApplicationWindow {
             Rectangle {
                 Layout.fillWidth: true; visible: app.message.length > 0; implicitHeight: banner.implicitHeight + 20
                 radius: 10; color: "#FFF4E5"; border.color: theme.warn
-                Text { id: banner; objectName: "messageBanner"; anchors.fill: parent; anchors.margins: 10; wrapMode: Text.Wrap
+                TextEdit { id: banner; objectName: "messageBanner"; anchors.fill: parent; anchors.margins: 10; wrapMode: TextEdit.Wrap
+                       readOnly: true; selectByMouse: true; textFormat: TextEdit.PlainText
                        text: app.message; color: theme.text; font.family: theme.font; font.pixelSize: 13 }
             }
             StackLayout {
@@ -210,6 +215,10 @@ ApplicationWindow {
                                        implicitWidth: 110; implicitHeight: 34; visible: detailPage.u.status === "approved"
                                        onClicked: win.ask("revoke", detailPage.u.id, "Release the approved computer for " + detailPage.u.email
                                                           + "? The next computer that signs in will be bound instead.") }
+                        ActionButton { objectName: "detailResetPassword"; theme: theme; text: "Reset password"; outline: true; tone: theme.warn
+                                       implicitWidth: 130; implicitHeight: 34; visible: (detailPage.u.id ?? 0) > 0; enabled: !app.authBusy
+                                       onClicked: win.ask("resetPassword", detailPage.u.id, "Reset the password for " + detailPage.u.email
+                                                          + "? Their sessions end now, which stops a running automation at its next safe point.") }
                         ActionButton { theme: theme; text: "Back to users"; outline: true; implicitWidth: 130; implicitHeight: 34
                                        onClicked: win.pageIndex = 0 }
                     }
@@ -240,6 +249,21 @@ ApplicationWindow {
                         rows: detailPage.snap ? detailPage.snap.senders : []
                     }
                 }
+                // 4: who asked for a new password. The password itself never leaves the server.
+                AdminTable { scrollWhenNarrow: true;
+                    objectName: "passwordsTable"; theme: theme; emptyText: "No password changes are waiting for approval."
+                    columns: [{title: "Name", key: "name", width: 200}, {title: "User", key: "email", width: 0},
+                              {title: "Requested", key: "requested", width: 160}]
+                    rows: app.passwordRequests
+                    actions: [{label: "Approve", op: "approve", tone: theme.ok}, {label: "Reject", op: "reject", tone: theme.danger, outline: true}]
+                    onAct: function (op, row) {
+                        win.passwordStamp = row.requested_at
+                        if (op === "approve") win.ask("approvePassword", row.id, "Approve the new password for " + row.email
+                            + "? Check with them first that they asked for it. Their sessions end now, which stops a running "
+                            + "automation at its next safe point.")
+                        else app.rejectPassword(row.id, row.requested_at)
+                    }
+                }
             }
         }
     }
@@ -266,6 +290,8 @@ ApplicationWindow {
             else if (p.op === "pause") app.pauseUser(p.id)
             else if (p.op === "remove") app.removeUserWithReason(p.id, reasonField.text)
             else if (p.op === "revoke") app.revokeDevice(p.id)
+            else if (p.op === "resetPassword") app.resetPassword(p.id)
+            else if (p.op === "approvePassword") app.approvePassword(p.id, win.passwordStamp)
             else if (p.op === "transfer") app.approveTransfer(p.id)
             else if (p.op === "pauseAll") app.pauseAll()
             else if (p.op === "resumeAll") app.resumeAll()

@@ -15,6 +15,7 @@ from PySide6.QtCore import QCoreApplication, QUrl  # noqa: E402
 
 from desktop.app_bridge import AppBridge  # noqa: E402
 from desktop.auth_client import AuthClient  # noqa: E402
+from desktop.consent import record_consent  # noqa: E402
 from desktop.workspace_setup import WorkspaceLocator  # noqa: E402
 from mail_engine.automation.run_control import control  # noqa: E402
 from mail_engine.config import config as engine_config  # noqa: E402
@@ -189,7 +190,7 @@ def test_production_start_is_blocked_until_auth_and_workspace_are_valid(world, m
     assert b.state == "idle" and "Sign in first" in b.message
     sign_in(b)
     b.start()                                                 # signed in, workspace incomplete
-    assert b.state == "idle" and "missing required files" in b.message
+    assert wait_for(lambda: "missing required files" in b.message) and b.state == "idle"
     complete(b, tmp)
     b.finishSetup()
     root = d.with_name("workspace")
@@ -199,12 +200,24 @@ def test_production_start_is_blocked_until_auth_and_workspace_are_valid(world, m
     calls = []
     monkeypatch.setattr("desktop.outlook_check.require_firefox", lambda: None)
     monkeypatch.setattr("mail_engine.desktop_entry.main", lambda **kwargs: calls.append(kwargs))
+    b.start()                                                 # "U" has no sending schedule, so no daily cap either
+    assert wait_for(lambda: "no sending schedule" in b.message) and b.state == "idle" and not calls
+    monkeypatch.setattr("desktop.app_bridge.schedule_problem", lambda name, day: "")
+    b.start()
+    assert wait_for(lambda: "no consent record" in b.message) and b.state == "idle" and not calls
+    evidence = tmp / "evidence.csv"
+    evidence.write_text("synthetic opt-in export")
+    record_consent(root, basis="explicit_opt_in", evidence_path=evidence, optout_method="reply STOP",
+                   attested_by="Synthetic Tester", recipients_attested=1, key_path=tmp / "k.key")
     b.start()
     assert wait_for(lambda: b.state == "finished")
     assert calls == [{"campaign": "U", "retry_verified": False}]
+    (root / "recipient_list.csv").write_text("email\nother@example.test\n")       # not the list consent was given for
+    b.start()
+    assert wait_for(lambda: "recipient list changed" in b.message) and len(calls) == 1
     (root / "recipient_list.csv").unlink()
     b.start()
-    assert b.stage == "setup" and [s["kind"] for s in b.setupSteps] == ["recipient"]
+    assert wait_for(lambda: b.stage == "setup") and [s["kind"] for s in b.setupSteps] == ["recipient"]
     assert len(calls) == 1
 
 
@@ -246,4 +259,4 @@ def test_live_start_refuses_a_temporary_root(world):
     b._locator._allow_temp = False                  # production setting; tmp is under %TEMP%
     b.setMode("live")
     b.start()
-    assert b.state == "idle" and "temporary folder" in b.message
+    assert wait_for(lambda: "temporary folder" in b.message) and b.state == "idle"

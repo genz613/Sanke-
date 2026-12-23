@@ -47,7 +47,7 @@ def probe(app,b,e,w):
     assert QMetaObject.invokeMethod(b, "setMode", Q_ARG(str,"live"))
     assert not b.liveAllowed and b.mode=="test"
     b.start()
-    assert b.state=="idle" and "disabled" in b.message
+    assert wait_for(lambda: "disabled" in b.message) and b.state=="idle"
     b._sync_snapshot()
     b._recheck_tick()
     assert not b._synced and not b._checking

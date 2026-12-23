@@ -50,7 +50,7 @@ def folder_work(ledger, store, *, verified=False):
     sync=Mock()
     sync.export_to_excel.side_effect=store.sync.export_to_excel
     legacy_queue=Mock(side_effect=AssertionError('activated CLI constructed a retry-bearing legacy queue'))
-    namespace=dict(SyncManager=lambda:sync,SenderManager=lambda:manager,retry_verified=verified,
+    namespace=dict(SyncManager=lambda:sync,SenderManager=lambda:manager,retry_verified=verified,campaign=None,
         config=config,time=SimpleNamespace(time=time.time,sleep=lambda _:None),random=cli.random,logging=logging,
         MultiBrowserWorker=batch_queue.MultiBrowserWorker,SenderRowQueue=legacy_queue,
         DatabaseManager=lambda:store.db,RecipientManager=lambda:Mock(get_used_count=lambda:0),

@@ -13,7 +13,7 @@ os.environ.setdefault("QT_QUICK_BACKEND", "software")
 from PySide6.QtCore import QCoreApplication  # noqa: E402
 
 from desktop.admin_bridge import AdminBridge  # noqa: E402
-from desktop.auth_client import AuthClient  # noqa: E402
+from desktop.auth_client import AuthClient, AuthError  # noqa: E402
 from server import security  # noqa: E402
 from server.app import Settings, create_app  # noqa: E402
 from server.models import User, utcnow  # noqa: E402
@@ -86,6 +86,36 @@ def test_admin_approves_registration_and_user_can_then_sign_in(world):
     assert wait_for(lambda: bridge.message == "Done.")
     assert bridge.users[0]["status"] == "approved"
     assert user_login(http).status_code == 200
+
+
+def test_admin_approves_a_password_change(world):
+    http, bridge = world
+    http.post("/auth/register", json={"email": "u@example.com", "full_name": "U", "password": PW})
+    sign_in(bridge)
+    bridge.approveUser(bridge.users[0]["id"])
+    settle(bridge)
+    client = AuthClient(lambda m, p, b=None, t=None: (lambda r: (r.status_code, r.json()))(http.request(m, p, json=b)),
+                        device_id="PC-1", device_name="PC-1")
+    client.change_password("u@example.com", PW, "a-brand-new-password")
+    assert client.notice.startswith("Request sent.") and user_login(http).status_code == 200
+    bridge.refresh()
+    assert wait_for(lambda: len(bridge.passwordRequests) == 1)
+    row = bridge.passwordRequests[0]
+    bridge.approvePassword(row["id"], row["requested_at"])
+    assert wait_for(lambda: bridge.passwordRequests == [] and not bridge.authBusy)
+    assert bridge.message == "u@example.com now signs in with the new password."
+    assert user_login(http).status_code == 401
+    client.login("u@example.com", "a-brand-new-password")
+
+
+def test_admin_app_still_loads_from_a_server_without_password_requests(world):
+    _, bridge = world
+    call = bridge._auth._call
+    bridge._auth._call = lambda m, path, *a: ((404, {"detail": "Not Found"}) if "password-requests" in path
+                                              else call(m, path, *a))
+    sign_in(bridge)
+    settle(bridge)
+    assert bridge.passwordRequests == [] and bridge.refreshStatus.startswith("Updated")
 
 
 def test_admin_approves_device_transfer_and_can_remove_and_release(world):
@@ -197,7 +227,7 @@ def test_admin_makes_no_calls_on_its_own(world):
     assert len(bridge.calls) == before
     bridge.refresh()
     settle(bridge)
-    assert len(bridge.calls) == before + 4               # users, devices, audit, summary
+    assert len(bridge.calls) == before + 5               # users, devices, audit, summary, password requests
 
 
 def test_expired_admin_session_returns_to_sign_in(world):
@@ -247,3 +277,28 @@ def test_cancel_on_a_confirmation_never_runs_the_action():
              "assert 'not configured' in bridge.authMessage, bridge.authMessage\n")
     ok, warnings = load_qml("admin", probe)
     assert ok and not warnings, warnings
+
+
+def test_failed_change_password_names_the_cause_and_does_not_stay_on_the_sign_in_form():
+    """An older server answers 404 without a code. The window used to show only "Request failed."."""
+    probe = ("from PySide6.QtCore import QObject, QMetaObject\n"
+             "from desktop.auth_client import AuthClient\n"
+             "bridge._auth = AuthClient(lambda *a: (404, {'detail': 'Not Found'}), 'admin')\n"
+             "root = engine.rootObjects()[0]\n"
+             "text, toggle = (root.findChild(QObject, n) for n in ('authMessage', 'changePasswordToggle'))\n"
+             "QMetaObject.invokeMethod(toggle, 'click')\n"
+             "bridge.changePassword('a@example.test', 'old', 'new-password')\n"
+             "QTest.qWait(400)\n"
+             "assert text.property('visible') and 'backend must be updated' in text.property('text')\n"
+             "QMetaObject.invokeMethod(toggle, 'click')\n"
+             "QTest.qWait(100)\n"
+             "assert not text.property('visible')\n")
+    ok, warnings = load_qml("admin", probe)
+    assert ok and not warnings, warnings
+
+
+@pytest.mark.parametrize("status, words", [(500, "server had a problem (error 500)"), (418, "error 418")])
+def test_errors_without_a_code_show_the_status(status, words):
+    with pytest.raises(AuthError) as caught:
+        AuthClient(lambda *a: (status, {}), "admin").login("a@example.test", PW)
+    assert words in str(caught.value)

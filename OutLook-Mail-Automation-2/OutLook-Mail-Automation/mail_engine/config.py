@@ -8,6 +8,7 @@ import os
 import datetime
 import json
 import logging
+import re
 import threading
 from dataclasses import dataclass
 from mail_engine.utils.path_helper import get_config_path, get_runtime_dir
@@ -171,7 +172,7 @@ FOLDERS_CONFIG = _load_schedules()
 
 
 def _normalized_folder_name(name):
-    """Normalize names for schedule prefix matching."""
+    """Normalize names for schedule matching."""
     return " ".join(str(name or "").strip().lower().split())
 
 
@@ -180,11 +181,11 @@ def schedule_folder_key(folder_name):
     normalized = _normalized_folder_name(folder_name)
     if "jgm73" in normalized:
         return "JGM73"
-    if normalized.startswith(("grow more", "growmore")):
-        return "Grow More"
-    if normalized.startswith(("bingo", "dhruv", "dev")):
-        return "Dhruv : Bingo"
-    return ""
+    # Whole first word only: "Bingo_2" and "Dev 2" match, "Devika" does not.
+    match = re.match(r"(grow ?more|bingo|dhruv|dev)(?![^\W\d_])", normalized)
+    if not match:
+        return ""
+    return "Grow More" if match[1].startswith("grow") else "Dhruv : Bingo"
 
 
 # =============================================================================

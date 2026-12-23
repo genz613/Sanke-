@@ -7,9 +7,19 @@ from pathlib import Path
 
 import yaml
 from mail_engine.config import DEFAULT_RECIPIENT_CAP, schedule_limits
+from mail_engine.config import schedule_folder_key as schedule_key
 from PySide6.QtCore import Property, QLockFile, QObject, Signal, Slot
 
 DAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+
+
+def schedule_problem(name, day):
+    """Why a live run must not start for this account today, or "". Without a schedule the engine has no daily cap."""
+    from mail_engine import config as engine
+    limits = engine.FOLDERS_CONFIG.get(schedule_key(name), {}).get(day) if schedule_key(name) else None
+    if not limits:
+        return f"no sending schedule is set for '{name}' on {day}."
+    return "" if limits.get("recipient_cap") else f"the {day} schedule has no daily recipient cap."
 
 
 def _range(values):
