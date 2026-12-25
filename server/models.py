@@ -2,7 +2,7 @@
 
 from datetime import datetime, timezone
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -27,12 +27,25 @@ class User(Base):
     approved_device_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     approved_device_name: Mapped[str | None] = mapped_column(String(200), nullable=True)
     token_version: Mapped[int] = mapped_column(Integer, default=0)
-    failed_logins: Mapped[int] = mapped_column(Integer, default=0)
+    failed_logins: Mapped[int] = mapped_column(Integer, default=0)          # unused since Throttle; kept for old rows
     locked_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     approved_by: Mapped[str | None] = mapped_column(String(320), nullable=True)
     last_login_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    must_change_password: Mapped[bool | None] = mapped_column(Boolean, default=False, nullable=True)
+    # A requested new password (hash only). It replaces password_hash when an administrator approves it.
+    pending_password_hash: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    password_requested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class Throttle(Base):
+    """Attempt counter for one fixed window. The key is a hash, so no address or e-mail is stored."""
+    __tablename__ = "auth_throttle"
+
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    count: Mapped[int] = mapped_column(Integer)
+    resets_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
 
 
 class DeviceRequest(Base):
@@ -73,14 +86,20 @@ class UserSnapshot(Base):
     payload: Mapped[str] = mapped_column(Text)
 
 
-ADDED_COLUMNS = {"users": {"last_login_at": "TIMESTAMP"}}       # added in place to databases made before them
+# Added in place to databases made before them.
+ADDED_COLUMNS = {"users": {"last_login_at": "TIMESTAMP", "must_change_password": "BOOLEAN",
+                           "pending_password_hash": "VARCHAR(255)",
+                           "password_requested_at": "TIMESTAMP WITH TIME ZONE"}}
 
 
-def add_missing_columns(engine):
-    """create_all() never alters an existing table; add the few nullable columns added since (additive only)."""
+def prepare_schema(engine):
+    """Create missing tables, and add the few nullable columns create_all() never adds to an existing table."""
     from sqlalchemy import inspect, text
-    insp = inspect(engine)
     with engine.begin() as conn:
+        if engine.dialect.name == "postgresql":      # several serverless instances may start at once: one at a time
+            conn.execute(text("SELECT pg_advisory_xact_lock(20261223)"))
+        Base.metadata.create_all(conn)
+        insp = inspect(conn)
         for table, cols in ADDED_COLUMNS.items():
             have = {c["name"] for c in insp.get_columns(table)}
             for name, sql_type in cols.items():

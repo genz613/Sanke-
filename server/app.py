@@ -6,6 +6,8 @@ while the approved computer keeps working. Automation.exe and Admin.exe use sepa
 token audiences. Application login only; unrelated to Outlook sender accounts.
 """
 
+import hashlib
+import ipaddress
 import json
 import os
 from dataclasses import dataclass
@@ -13,15 +15,17 @@ from datetime import datetime, timedelta, timezone
 from typing import Annotated
 
 import jwt
-from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import BaseModel, ConfigDict, EmailStr, Field
-from sqlalchemy import create_engine, select
+from pydantic import AfterValidator, AwareDatetime, BaseModel, ConfigDict, EmailStr, Field, StringConstraints
+from sqlalchemy import case, create_engine, delete, select, update
+from sqlalchemy.dialects import postgresql, sqlite
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from server import security
-from server.models import AuditLog, Base, DeviceRequest, User, UserSnapshot, add_missing_columns, utcnow
+from server.models import AuditLog, DeviceRequest, Throttle, User, UserSnapshot, prepare_schema, utcnow
 
 
 @dataclass
@@ -29,9 +33,12 @@ class Settings:
     database_url: str
     jwt_secret: str
     token_ttl_minutes: int = 720
-    auto_bind_first_device: bool = True
-    max_failed_logins: int = 5
+    auto_bind_first_device: bool = False
+    max_failed_logins: int = 5            # per account and network address
     lock_minutes: int = 15
+    max_failed_per_ip: int = 30           # per network address, over all accounts
+    max_registrations_per_hour: int = 10  # per network address
+    behind_vercel: bool = False           # trust the client address Vercel sets (it overwrites any sent by a client)
 
 
 def settings_from_env():
@@ -42,22 +49,49 @@ def settings_from_env():
         database_url=os.environ.get("DATABASE_URL", "sqlite:///./auth_dev.db"),
         jwt_secret=secret,
         token_ttl_minutes=int(os.environ.get("AUTH_TOKEN_TTL_MINUTES", "720")),
-        auto_bind_first_device=os.environ.get("AUTH_AUTO_BIND_FIRST_DEVICE", "1") == "1")
+        auto_bind_first_device=os.environ.get("AUTH_AUTO_BIND_FIRST_DEVICE", "0") == "1",
+        behind_vercel=os.environ.get("VERCEL") == "1")
 
 
 # ------------------------------------------------------------------ request models
+def _printable(value):
+    if any(ord(c) < 32 or ord(c) == 127 for c in value):
+        raise ValueError("control characters are not allowed")      # PostgreSQL also refuses NUL
+    return value
+
+
+def _log_text(value):
+    return "".join(c for c in value if c in "\n\r\t" or (ord(c) >= 32 and ord(c) != 127))
+
+
+Printable = Annotated[str, AfterValidator(_printable)]
+
+
 class RegisterIn(BaseModel):
     email: EmailStr
-    full_name: str = Field(min_length=1, max_length=200)
+    full_name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200),
+                         AfterValidator(_printable)]
     password: str = Field(min_length=security.MIN_PASSWORD, max_length=256)
+    device_id: Printable = Field(default="", max_length=128)
+    device_name: Printable = Field(default="", max_length=200)
 
 
 class LoginIn(BaseModel):
     email: EmailStr
     password: str = Field(max_length=256)
     client: str = Field(pattern="^(automation|admin)$")
-    device_id: str = Field(default="", max_length=128)
-    device_name: str = Field(default="", max_length=200)
+    device_id: Printable = Field(default="", max_length=128)
+    device_name: Printable = Field(default="", max_length=200)
+
+
+class ChangePasswordIn(BaseModel):
+    email: EmailStr
+    password: str = Field(max_length=256)
+    new_password: str = Field(min_length=security.MIN_PASSWORD, max_length=256)
+
+
+class PasswordDecisionIn(BaseModel):
+    requested_at: str = Field(max_length=64)          # the request the admin saw; a newer one needs a new decision
 
 
 Count = Annotated[int, Field(strict=True, ge=0, le=10_000_000)]
@@ -100,9 +134,12 @@ class SnapshotTotals(_Strict):
 
 
 class SnapshotIn(_Strict):
-    generated_at: datetime
+    generated_at: AwareDatetime
     totals: SnapshotTotals
     senders: list[SenderSnapshot] = Field(default_factory=list, max_length=5000)
+    last_run_log: Annotated[str, Field(max_length=65536), AfterValidator(_log_text)] = ""
+    last_run_status: Short = ""
+    last_run_finished_at: Annotated[str, Field(max_length=40)] = ""
 
 
 class ConfirmIn(BaseModel):
@@ -110,7 +147,7 @@ class ConfirmIn(BaseModel):
 
 
 class ReasonIn(BaseModel):
-    reason: str = Field(default="", max_length=300)
+    reason: Annotated[str, AfterValidator(lambda v: v.replace("\0", ""))] = Field(default="", max_length=300)
 
 
 PAUSED_MESSAGE = "Account Paused by Administrator"
@@ -130,12 +167,13 @@ def create_app(settings):
     kw = {}
     if settings.database_url.startswith("sqlite") and ":memory:" in settings.database_url:
         kw = {"connect_args": {"check_same_thread": False}, "poolclass": StaticPool}
+    elif not settings.database_url.startswith("sqlite"):
+        kw = {"pool_pre_ping": True, "pool_recycle": 300}      # hosted PostgreSQL closes idle connections
     engine = create_engine(settings.database_url, **kw)
-    Base.metadata.create_all(engine)
-    add_missing_columns(engine)
+    prepare_schema(engine)
     Session_ = sessionmaker(engine, expire_on_commit=False)
     bearer = HTTPBearer(auto_error=False)
-    app = FastAPI(title="Outlook Automation auth service", docs_url=None, redoc_url=None)
+    app = FastAPI(title="Outlook Automation auth service", docs_url=None, redoc_url=None, openapi_url=None)
     app.state.session_factory = Session_
     app.state.engine = engine
     app.state.settings = settings
@@ -147,12 +185,84 @@ def create_app(settings):
     def audit(session, actor, action, target="", detail=""):
         session.add(AuditLog(actor=actor, action=action, target=target, detail=detail))
 
+    # ------------------------------------------------------------------ throttling
+    def client_ip(request):
+        ip = request.headers.get("x-vercel-forwarded-for", "").split(",")[0].strip() if settings.behind_vercel else ""
+        ip = ip or (request.client.host if request.client else "unknown")
+        try:
+            if ipaddress.ip_address(ip).version == 6:          # one subscriber usually holds a whole /64
+                return str(ipaddress.ip_network(ip + "/64", strict=False))
+        except ValueError:
+            pass
+        return ip
+
+    def hit(session, minutes, *parts):
+        """Count one attempt in a fixed window. Atomic in the database, so parallel requests cannot slip through.
+        Returns (key, attempts so far)."""
+        key, now = hashlib.sha256("|".join(parts).encode()).hexdigest(), utcnow()
+        insert = (postgresql if engine.dialect.name == "postgresql" else sqlite).insert(Throttle)
+        insert = insert.values(key=key, count=1, resets_at=now + timedelta(minutes=minutes))
+        expired = Throttle.resets_at <= now
+        count = session.execute(insert.on_conflict_do_update(index_elements=[Throttle.key], set_={
+            "count": case((expired, 1), else_=Throttle.count + 1),
+            "resets_at": case((expired, insert.excluded.resets_at), else_=Throttle.resets_at),
+        }).returning(Throttle.count)).scalar_one()
+        if count == 1:
+            session.execute(delete(Throttle).where(Throttle.resets_at <= now))
+        session.commit()
+        return key, count
+
+    def check_password(session, request, email, password):
+        """The user for a correct password, else 401/429. Every attempt is counted before the password is checked.
+
+        Limits are per account AND network address, so a stranger cannot lock the owner out, and they apply to
+        unknown addresses too, so they do not reveal which accounts exist.
+        ponytail: no account-wide limit; a botnet gets 5 guesses per address. Add a CAPTCHA/MFA if that matters.
+        """
+        ip = client_ip(request)
+        pair, tries = hit(session, settings.lock_minutes, "login", email, ip)
+        if tries > settings.max_failed_logins:
+            raise _refuse(429, "locked", "Too many failed attempts. Try again later.")
+        address, from_ip = hit(session, settings.lock_minutes, "login-ip", ip)
+        if from_ip > settings.max_failed_per_ip:
+            raise _refuse(429, "locked", "Too many failed attempts. Try again later.")
+        user = session.scalar(select(User).where(User.email == email))
+        if user is None:
+            security.burn_verify(password)
+        if user is None or not security.verify_password(password, user.password_hash):
+            if user is not None and tries == settings.max_failed_logins:
+                audit(session, email, "lockout", email, ip)
+                session.commit()
+            raise _refuse(401, "invalid_credentials", "Incorrect e-mail or password.")
+        session.execute(delete(Throttle).where(Throttle.key == pair))
+        session.execute(update(Throttle).where(Throttle.key == address, Throttle.count > 0)
+                        .values(count=Throttle.count - 1))
+        session.commit()
+        return user
+
+    def refuse_inactive(user):
+        refusals = {"pending": ("pending_approval", "Your registration is waiting for administrator approval."),
+                    "rejected": ("rejected", "This registration was declined."),
+                    "paused": ("account_paused", PAUSED_MESSAGE),
+                    "removed": ("removed", "This account was removed by an administrator."),
+                    "suspended": ("removed", "This account was removed by an administrator.")}
+        if user.status in refusals:
+            raise _refuse(403, *refusals[user.status])
+
+    def new_token(user, audience, device):
+        return {"access_token": security.make_token(
+                    settings.jwt_secret, user_id=user.id, role=user.role, device_id=device,
+                    token_version=user.token_version, audience=audience, ttl_minutes=settings.token_ttl_minutes),
+                "token_type": "bearer", "expires_in": settings.token_ttl_minutes * 60}
+
     def authenticate(audience, allow_paused=False):
         def dep(cred: HTTPAuthorizationCredentials | None = Depends(bearer), session: Session = Depends(db)):
             if cred is None:
                 raise _refuse(401, "missing_token", "Sign in required.")
             try:
                 claims = security.read_token(settings.jwt_secret, cred.credentials, audience)
+            except jwt.ExpiredSignatureError:
+                raise _refuse(401, "token_expired", "Your session has expired. Sign in again.")
             except jwt.PyJWTError:
                 raise _refuse(401, "invalid_token", "Session expired or invalid.")
             user = session.get(User, int(claims["sub"]))
@@ -174,55 +284,40 @@ def create_app(settings):
 
     # ---------------------------------------------------------------- public API
     @app.post("/auth/register", status_code=202)
-    def register(body: RegisterIn, session: Session = Depends(db)):
+    def register(body: RegisterIn, request: Request, session: Session = Depends(db)):
         email = body.email.lower()
-        # Same answer whether or not the address exists, so this cannot be used to probe accounts.
+        if hit(session, 60, "register", client_ip(request))[1] > settings.max_registrations_per_hour:
+            raise _refuse(429, "rate_limited", "Too many registration requests. Try again later.")
+        # Same answer and the same work whether or not the address exists, so this cannot be used to probe accounts.
+        password_hash = security.hash_password(body.password)
+        dev_id = body.device_id.strip() or None
+        dev_name = (body.device_name.strip() or dev_id) if dev_id else None
         if session.scalar(select(User).where(User.email == email)) is None:
-            session.add(User(email=email, full_name=body.full_name.strip(),
-                             password_hash=security.hash_password(body.password)))
-            audit(session, email, "register", email)
-            session.commit()
+            session.add(User(email=email, full_name=body.full_name, password_hash=password_hash,
+                             approved_device_id=dev_id, approved_device_name=dev_name))
+            audit(session, email, "register", email, dev_name or "")
+            try:
+                session.commit()
+            except IntegrityError:                       # the same address registered in parallel
+                session.rollback()
         return {"status": "pending_approval",
                 "message": "If this address can be registered, an administrator will review the request."}
 
     @app.post("/auth/login")
-    def login(body: LoginIn, session: Session = Depends(db)):
-        email = body.email.lower()
-        user = session.scalar(select(User).where(User.email == email))
-        now = utcnow()
-        if user is None:
-            security.burn_verify(body.password)
-            raise _refuse(401, "invalid_credentials", "Incorrect e-mail or password.")
-        if user.locked_until and _aware(user.locked_until) > now:
-            raise _refuse(429, "locked", "Too many failed attempts. Try again later.")
-        if not security.verify_password(body.password, user.password_hash):
-            user.failed_logins += 1
-            if user.failed_logins >= settings.max_failed_logins:
-                user.locked_until = now + timedelta(minutes=settings.lock_minutes)
-                user.failed_logins = 0
-                audit(session, email, "lockout", email)
-            session.commit()
-            raise _refuse(401, "invalid_credentials", "Incorrect e-mail or password.")
-        user.failed_logins = 0
-        user.locked_until = None
-
-        refusals = {"pending": ("pending_approval", "Your registration is waiting for administrator approval."),
-                    "rejected": ("rejected", "This registration was declined."),
-                    "paused": ("account_paused", PAUSED_MESSAGE),
-                    "removed": ("removed", "This account was removed by an administrator."),
-                    "suspended": ("removed", "This account was removed by an administrator.")}
-        if user.status in refusals:
-            session.commit()
-            raise _refuse(403, *refusals[user.status])
+    def login(body: LoginIn, request: Request, session: Session = Depends(db)):
+        email, now = body.email.lower(), utcnow()
+        user = check_password(session, request, email, body.password)
+        refuse_inactive(user)
+        if user.must_change_password:
+            raise _refuse(403, "password_change_required",
+                          "Your password was reset. Press Change password and choose a new one.")
 
         if body.client == "admin":
             if user.role != "admin":
-                session.commit()
                 raise _refuse(403, "not_admin", "Administrator access required.")
             device = None
         else:
             if user.role == "admin":
-                session.commit()
                 raise _refuse(403, "use_admin_app", "Administrator accounts sign in with the admin application.")
             device = body.device_id.strip()
             if not device:
@@ -242,16 +337,43 @@ def create_app(settings):
                     audit(session, email, "device_requested", email, body.device_name)
                 session.commit()
                 raise _refuse(403, "device_not_approved",
-                              "This computer is not approved. An administrator has been asked to approve it; "
-                              "the currently approved computer is not affected.")
+                              "This computer is not approved for this account. An administrator has been asked to "
+                              "approve this device before Automation can open.")
         audit(session, email, "login", email, body.client)
         user.last_login_at = now
         session.commit()
-        token = security.make_token(settings.jwt_secret, user_id=user.id, role=user.role, device_id=device,
-                                    token_version=user.token_version, audience=body.client,
-                                    ttl_minutes=settings.token_ttl_minutes)
-        return {"access_token": token, "token_type": "bearer", "expires_in": settings.token_ttl_minutes * 60,
-                "role": user.role, "full_name": user.full_name}
+        return {**new_token(user, body.client, device), "role": user.role, "full_name": user.full_name}
+
+    @app.post("/auth/refresh")
+    def refresh(user: User = Depends(current_user_even_paused)):
+        """A new token for a session that is still allowed, so a long run is not cut off when the first one expires."""
+        return new_token(user, "automation", user.approved_device_id)
+
+    @app.post("/auth/change-password")
+    def change_password(body: ChangePasswordIn, request: Request, session: Session = Depends(db)):
+        """Needs the current (or temporary) password. A user's new password only takes effect once an administrator
+        approves it. It is direct for administrators, and after an administrator reset, which is itself the approval."""
+        user = check_password(session, request, body.email.lower(), body.password)
+        checked = user.password_hash
+        session.refresh(user, with_for_update=True)
+        if user.password_hash != checked:                    # reset or approved while this request was running
+            raise _refuse(401, "invalid_credentials", "Incorrect e-mail or password.")
+        refuse_inactive(user)
+        if body.new_password == body.password:
+            raise _refuse(422, "same_password", "Choose a password that differs from the current one.")
+        new_hash = security.hash_password(body.new_password)
+        if user.role != "admin" and not user.must_change_password:
+            user.pending_password_hash, user.password_requested_at = new_hash, utcnow()
+            audit(session, user.email, "password_change_requested", user.email)
+            session.commit()
+            return {"status": "pending_approval", "message": "Request sent. The password changes when an administrator "
+                    "approves it. Until then, sign in with your current password."}
+        user.password_hash = new_hash
+        user.must_change_password = False
+        user.token_version += 1
+        audit(session, user.email, "password_changed", user.email)
+        session.commit()
+        return {"status": "changed", "message": "Password changed. Sign in with the new password."}
 
     @app.get("/auth/me")
     def me(user: User = Depends(current_user)):
@@ -262,8 +384,14 @@ def create_app(settings):
     def upload_snapshot(body: SnapshotIn, user: User = Depends(current_user_even_paused),
                         session: Session = Depends(db)):
         """Automation.exe sends its locally saved dashboard once per sign-in (and after a run that ends in an
-        administrator pause). The newest snapshot replaces the previous one."""
-        row = session.get(UserSnapshot, user.id) or UserSnapshot(user_id=user.id)
+        administrator pause). The newest snapshot replaces the previous one; a late, older one is ignored."""
+        row = session.get(UserSnapshot, user.id, with_for_update=True)
+        # A computer whose clock runs ahead must not block its own later snapshots.
+        body.generated_at = min(body.generated_at, utcnow())
+        if row is None:
+            row = UserSnapshot(user_id=user.id)
+        elif body.generated_at < _aware(datetime.fromisoformat(json.loads(row.payload)["generated_at"])):
+            return {"status": "ignored_older"}
         row.synced_at = utcnow()
         row.last_run_recipients = body.totals.last_run_recipients
         row.payload = body.model_dump_json()
@@ -279,18 +407,15 @@ def create_app(settings):
     @app.post("/auth/confirm-password")
     def confirm_password(body: ConfirmIn, user: User = Depends(current_user), session: Session = Depends(db)):
         """Re-authentication before a local sender password is shown. Only this account password travels."""
-        now = utcnow()
-        if user.locked_until and _aware(user.locked_until) > now:
+        key, tries = hit(session, settings.lock_minutes, "confirm", str(user.id))
+        if tries > settings.max_failed_logins:
             raise _refuse(429, "locked", "Too many failed attempts. Try again later.")
         if not security.verify_password(body.password, user.password_hash):
-            user.failed_logins += 1
-            if user.failed_logins >= settings.max_failed_logins:
-                user.locked_until = now + timedelta(minutes=settings.lock_minutes)
-                user.failed_logins = 0
+            if tries == settings.max_failed_logins:
                 audit(session, user.email, "lockout", user.email, "confirm-password")
-            session.commit()
+                session.commit()
             raise _refuse(401, "invalid_credentials", "Incorrect password.")
-        user.failed_logins = 0
+        session.execute(delete(Throttle).where(Throttle.key == key))
         audit(session, user.email, "password_confirmed", user.email)
         session.commit()
         return {"status": "confirmed"}
@@ -363,22 +488,42 @@ def create_app(settings):
             user.approved_at, user.approved_by = utcnow(), admin.email
         elif new_status in REMOVED:
             user.token_version += 1  # emergency revocation: signs the user out everywhere at once
+            user.pending_password_hash = user.password_requested_at = None
         audit(session, admin.email, action, user.email, reason.strip())
         session.commit()
         return _user_row(user, reasons=_block_reasons(session, [user]))
 
+    def _status_handler(new_status, allowed_from, action):
+        # A closure on purpose: extra handler parameters would become query inputs a caller could set.
+        def handler(user_id: int, body: ReasonIn | None = None, admin: User = Depends(current_admin),
+                    session: Session = Depends(db)):
+            return _set_status(user_id, new_status, allowed_from, action, admin, session, body.reason if body else "")
+        return handler
+
     # pause / resume are the normal, graceful path: the session stays valid so a running automation can finish.
-    # remove is the emergency revocation: every session ends at once (token_version bump in _set_status).
     for path, new, frm, act in (("approve", "approved", ("pending",), "approve"),
                                 ("reject", "rejected", ("pending",), "reject"),
                                 ("pause", "paused", ("approved",), "pause"),
                                 ("resume", "approved", ("paused",), "resume"),
-                                ("remove", "removed", ("approved", "paused", "pending", "suspended"), "remove"),
                                 ("reinstate", "approved", ("removed", "suspended", "rejected"), "reinstate")):
-        def handler(user_id: int, body: ReasonIn | None = None, admin: User = Depends(current_admin),
-                    session: Session = Depends(db), _n=new, _f=frm, _a=act):
-            return _set_status(user_id, _n, _f, _a, admin, session, body.reason if body else "")
-        app.post(f"/admin/users/{{user_id}}/{path}", name=f"user_{path}")(handler)
+        app.post(f"/admin/users/{{user_id}}/{path}", name=f"user_{path}")(_status_handler(new, frm, act))
+
+    @app.post("/admin/users/{user_id}/remove", name="user_remove")
+    def remove_user(user_id: int, body: ReasonIn | None = None, admin: User = Depends(current_admin),
+                    session: Session = Depends(db)):
+        """Permanent user removal: deletes account, device binding, and snapshot; sessions end immediately
+        and the user must submit a new account request to use the app again."""
+        user = session.get(User, user_id)
+        if user is None or user.role != "user":
+            raise _refuse(404, "not_found", "No such user.")
+        email = user.email
+        reason = body.reason.strip() if body else ""
+        audit(session, admin.email, "remove", email, reason)
+        session.execute(delete(DeviceRequest).where(DeviceRequest.user_id == user.id))
+        session.execute(delete(UserSnapshot).where(UserSnapshot.user_id == user.id))
+        session.delete(user)
+        session.commit()
+        return {"id": user_id, "email": email, "status": "removed", "deleted": True}
 
     # Bulk pause / resume: the same graceful pause as one user (sessions stay valid, a running automation
     # finishes, then the user is signed out). Pause All touches approved users only, Resume All paused users only.
@@ -398,6 +543,51 @@ def create_app(settings):
     @app.post("/admin/users/resume-all")
     def resume_all(admin: User = Depends(current_admin), session: Session = Depends(db)):
         return _bulk("paused", "approved", "resume", admin, session)
+
+    @app.post("/admin/users/{user_id}/reset-password")
+    def reset_password(user_id: int, admin: User = Depends(current_admin), session: Session = Depends(db)):
+        """A temporary password, shown to the admin once. The user must replace it before signing in."""
+        user = session.get(User, user_id)
+        if user is None or user.role != "user":
+            raise _refuse(404, "not_found", "No such user.")
+        temporary = security.temporary_password()
+        user.password_hash = security.hash_password(temporary)
+        user.pending_password_hash = user.password_requested_at = None
+        user.must_change_password = True
+        user.token_version += 1
+        audit(session, admin.email, "password_reset", user.email)
+        session.commit()
+        return {"email": user.email, "temporary_password": temporary}
+
+    @app.get("/admin/password-requests")
+    def list_password_requests(admin: User = Depends(current_admin), session: Session = Depends(db)):
+        rows = session.scalars(select(User).where(User.role == "user", User.pending_password_hash.is_not(None))
+                               .order_by(User.password_requested_at))
+        return [{"id": u.id, "email": u.email, "name": u.full_name,
+                 "requested_at": _aware(u.password_requested_at).isoformat()} for u in rows]
+
+    def _decide_password(user_id, requested_at, approve, admin, session):
+        user = session.get(User, user_id, with_for_update=True)
+        if (user is None or user.role != "user" or user.pending_password_hash is None
+                or _aware(user.password_requested_at).isoformat() != requested_at):
+            raise _refuse(409, "bad_state", "This password request is no longer waiting. Press Refresh.")
+        if approve:
+            user.password_hash = user.pending_password_hash
+            user.token_version += 1
+        user.pending_password_hash = user.password_requested_at = None
+        audit(session, admin.email, "password_change_approved" if approve else "password_change_rejected", user.email)
+        session.commit()
+        return {"email": user.email}
+
+    @app.post("/admin/users/{user_id}/approve-password")
+    def approve_password(user_id: int, body: PasswordDecisionIn, admin: User = Depends(current_admin),
+                         session: Session = Depends(db)):
+        return _decide_password(user_id, body.requested_at, True, admin, session)
+
+    @app.post("/admin/users/{user_id}/reject-password")
+    def reject_password(user_id: int, body: PasswordDecisionIn, admin: User = Depends(current_admin),
+                        session: Session = Depends(db)):
+        return _decide_password(user_id, body.requested_at, False, admin, session)
 
     @app.post("/admin/users/{user_id}/revoke-device")
     def revoke_device(user_id: int, admin: User = Depends(current_admin), session: Session = Depends(db)):
